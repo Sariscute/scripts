@@ -1,8 +1,3 @@
-if game.PlaceId == 6961824067 then
-	print("Welcome to Moon Hub!")
-end
-
------ SAR UI -----
 local SAR = loadstring(
 	game:HttpGet("https://raw.githubusercontent.com/Sariscute/Sar-UI-Library/refs/heads/main/second%20ver")
 )()
