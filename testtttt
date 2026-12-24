@@ -1,0 +1,1358 @@
+--[[
+    SARHUB | Ability Arena (PlaceId 106986181033085)
+    built on SAR UI (Sariscute/Sar-UI-Library, "second ver")
+
+    notes from the game file:
+      - networking is "Jolt" (buffer packets over two remotes), so actions go through the game's own modules:
+        CombatController:UseM1(), AbilityController:UseAbility(slot), CharacterController.Deploy()/ToLobby().
+      - every M1 packet carries a session key the server hands out at runtime (not in the place file),
+        so M1 is pressed through the game's own closure. If an executor can't share the game's modules,
+        the script detects it and falls back to real clicks / key presses.
+      - client anti-fling: own velocity > 350 (not ragdolled) snaps you back. Speed uses CFrame (no velocity),
+        fly stays under 320.
+      - WalkSpeed is rewritten every frame by the game, so speed is CFrame based.
+      - dashes (AbilityType "Dash") give i-frames and work while ragdolled.
+      - server checks (inferred): M1 + skill cooldown timestamps, hit distance, Deployed, ownership, 8s combat lock for lobby.
+]]
+
+local okLib, SAR = pcall(function()
+    return loadstring(game:HttpGet("https://raw.githubusercontent.com/Sariscute/Sar-UI-Library/main/second%20ver"))()
+end)
+if not okLib or type(SAR) ~= "table" then return end
+
+---------------------------------------------------------------- services
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local Lighting = game:GetService("Lighting")
+local VirtualUser = game:GetService("VirtualUser")
+local StarterPlayer = game:GetService("StarterPlayer")
+local VIM
+pcall(function() VIM = game:GetService("VirtualInputManager") end)
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function() Camera = workspace.CurrentCamera end)
+
+---------------------------------------------------------------- settings
+local S = {
+    Mode = "Blatant",
+    Delay = 0,
+    -- combat
+    KillAura = false, AuraTP = true, AuraRange = 300, AutoM1 = false,
+    AutoSkills = false, SkillSlots = { "Q", "E", "R", "F" }, SkillRange = 35, SkillCloseOnly = false,
+    FaceTarget = false, FaceSmooth = false, TargetMode = "Nearest", TargetPlayer = "", IgnoreFriends = true,
+    ReachOn = false, Reach = 2.5, DashHitboxOn = false, DashHitbox = 2.5, Stick = false, StickDist = 3,
+    AutoDodge = false, DodgeRange = 25, SaveDash = true, RagdollEscape = false, AutoBlock = false,
+    NoKnockback = false, AntiSlow = false,
+    -- farm
+    AutoFarm = false, FarmTP = true, AutoDeploy = false, LowHPEscape = false, EscapeHP = 30, EscapeTP = true,
+    AutoEquipBest = false, AutoHitsOffer = false, AutoLeaveOffer = false, StatsHUD = false,
+    -- movement
+    SpeedOn = false, Speed = 120, FlyOn = false, FlySpeed = 150, InfJump = false, Noclip = false, AntiKill = false,
+    -- visuals
+    ESP = false, AbilityESP = true, AttackWarn = false, Tracers = false, Fullbright = false, NoFog = false,
+    -- misc
+    AntiAFK = true, Notifs = true,
+}
+local PRESETS = {
+    Legit = { Delay = 0.05, AuraTP = false, AuraRange = 14, SkillCloseOnly = true, FaceSmooth = true,
+        Reach = 1.4, DashHitbox = 1.3, Stick = false, DodgeRange = 12, Speed = 26, FlySpeed = 60,
+        FarmTP = false, EscapeTP = false },
+    Blatant = { Delay = 0, AuraTP = true, AuraRange = 300, SkillCloseOnly = false, FaceSmooth = false,
+        Reach = 2.5, DashHitbox = 2.5, DodgeRange = 25, Speed = 120, FlySpeed = 150,
+        FarmTP = true, EscapeTP = true },
+}
+local UNLOADED = false
+local toggles, sliders, dropdowns = {}, {}, {}
+
+---------------------------------------------------------------- helpers
+local function char() return LocalPlayer.Character end
+local function hrp() local c = char() return c and c:FindFirstChild("HumanoidRootPart") end
+local function hum() local c = char() return c and c:FindFirstChildOfClass("Humanoid") end
+local function alive() local h = hum() return h and h.Health > 0 end
+local function pace(floor) return math.max(floor or 0.03, S.Delay) end
+local function now() local ok, t = pcall(function() return workspace:GetServerTimeNow() end) return ok and t or os.clock() end
+local function deployed(c) c = c or char() return c and c:GetAttribute("Deployed") == true and not c:GetAttribute("StarMode") end
+local guiParent
+pcall(function() guiParent = (gethui and gethui()) or game:GetService("CoreGui") end)
+guiParent = guiParent or LocalPlayer:WaitForChild("PlayerGui")
+local notifyFn
+local function notify(t, c, k) if S.Notifs and notifyFn then notifyFn(t, c, k) end end
+
+---------------------------------------------------------------- game modules (all optional)
+local Files = ReplicatedStorage:WaitForChild("Files", 20)
+local function path(...)
+    local cur = Files
+    for _, n in ipairs({ ... }) do
+        if not cur then return nil end
+        cur = cur:FindFirstChild(n)
+    end
+    return cur
+end
+local function tryRequire(inst)
+    if not inst then return nil end
+    local result, done = nil, false
+    task.spawn(function()
+        local ok, m = pcall(require, inst)
+        if ok then result = m end
+        done = true
+    end)
+    local t = os.clock()
+    while not done and os.clock() - t < 4 do task.wait(0.05) end
+    return result
+end
+local M = {}
+do
+    local list = {
+        CC = path("Client", "Controllers", "CombatController"),
+        AC = path("Client", "Controllers", "AbilityController"),
+        CharC = path("Client", "Controllers", "CharacterController"),
+        DC = path("Client", "Controllers", "DataController"),
+        AM = path("Shared", "Managers", "AbilityManager"),
+        CU = path("Shared", "Utility", "CharacterUtility"),
+        CbU = path("Shared", "Utility", "CombatUtility"),
+        SEU = path("Shared", "Utility", "StatusEffectUtility"),
+        M1Data = path("Shared", "Core", "Combat", "DefaultM1Data"),
+        Jolt = path("Shared", "Components", "Jolt"),
+    }
+    local pending = 0
+    for k, inst in pairs(list) do
+        pending = pending + 1
+        task.spawn(function() M[k] = tryRequire(inst) pending = pending - 1 end)
+    end
+    local t = os.clock()
+    while pending > 0 and os.clock() - t < 6 do task.wait(0.05) end
+end
+-- the shared copy of AbilityManager has every ability loaded; a fresh copy (some executors) is empty
+local function sharedModules()
+    return M.AM and type(M.AM._Abilities) == "table" and next(M.AM._Abilities) ~= nil
+end
+local m1Mode = (M.CC and M.CC.UseM1) and "module" or "click"
+local skillMode = (M.AC and M.AC.UseAbility and sharedModules()) and "module" or "keys"
+local joltCache = {}
+local function jolt(name)
+    if not (M.Jolt and M.Jolt.Client) then return nil end
+    if joltCache[name] then return joltCache[name] end
+    local ok, j = pcall(M.Jolt.Client, name)
+    if ok and j then joltCache[name] = j return j end
+end
+local function replica()
+    if M.DC and M.DC.GetReplica then
+        local ok, r = pcall(M.DC.GetReplica, M.DC)
+        if ok and type(r) == "table" and type(r.Data) == "table" then return r end
+    end
+end
+
+---------------------------------------------------------------- input fallbacks
+local function screenPoint()
+    local vp = Camera and Camera.ViewportSize or Vector2.new(800, 600)
+    return vp.X * 0.5, vp.Y * 0.62
+end
+local function click()
+    local x, y = screenPoint()
+    if VIM then
+        local ok = pcall(function()
+            VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
+            task.wait()
+            VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
+        end)
+        if ok then return end
+    end
+    if typeof(mouse1click) == "function" then pcall(mouse1click) return end
+    pcall(function() VirtualUser:Button1Down(Vector2.new(x, y)) task.wait() VirtualUser:Button1Up(Vector2.new(x, y)) end)
+end
+local function pressKey(kc)
+    if VIM then
+        pcall(function()
+            VIM:SendKeyEvent(true, kc, false, game)
+            task.wait()
+            VIM:SendKeyEvent(false, kc, false, game)
+        end)
+    elseif typeof(keypress) == "function" and typeof(keyrelease) == "function" then
+        local codes = { Q = 0x51, E = 0x45, R = 0x52, F = 0x46, M = 0x4D }
+        local c = codes[kc.Name]
+        if c then pcall(keypress, c) task.wait() pcall(keyrelease, c) end
+    end
+end
+local SLOT_KEYS = { Enum.KeyCode.Q, Enum.KeyCode.E, Enum.KeyCode.R, Enum.KeyCode.F }
+local SLOT_INDEX = { Q = 1, E = 2, R = 3, F = 4 }
+
+---------------------------------------------------------------- abilities data
+local PASS = {
+    EarlyAccess = 1900314357, ["Space Outlaw"] = 1857061600, Angelic = 1856941702, ["One Punch"] = 1860151395,
+    ["Strongest Sorcerer"] = 1898610386, MonkeyKing = 1976085396, Horseman = 2057766600, Ascendent = 2100374309,
+}
+local GROUP_ID = 179853653
+-- name used by the server, menu name, hits needed, gamepass key, best-pick score
+local ABILITIES = {
+    { "Wind", "Wind", 0 }, { "Fire", "Fire", 25 }, { "Water", "Water", 50 }, { "Rock", "Rock", 100 },
+    { "Ice", "Ice", 150 }, { "Lightning", "Lightning", 250 }, { "Phychic", "Psychic", 350 }, { "Archer", "Archer", 400 },
+    { "Slime", "Slime", 450 }, { "Ninja", "Ninja", 550 }, { "Brawler", "Brawler", 750 }, { "Pirate", "Pirate", 1000 },
+    { "Beam", "Beam", 1150 }, { "Knight", "Knight", 1350 }, { "The Hero", "The Hero", 1500 },
+    { "Retro Fighter", "Retro Fighter", 2000 }, { "Explosive", "Explosive", 2500 }, { "Sea King", "Sea King", 3000 },
+    { "Shadow", "Shadow", 3500 }, { "Vampire", "Vampire", 5000 }, { "Astral", "Astral", 7500 },
+    { "Cursed", "Cursed", 10000 }, { "Flame", "Inferno", 15000 }, { "Necromancer", "Necromancer", 20000 },
+    { "Kinetic", "Kinetic", 25000 }, { "Elemental", "Fire God", 30000 },
+    { "BlueFire", "Blue Fire", nil, "group", 600 }, { "Reaper", "Reaper", nil, "EarlyAccess", 99000 },
+    { "Space Outlaw", "Space Outlaw", nil, "Space Outlaw", 100001 }, { "One Punch", "One Punch", nil, "One Punch", 100002 },
+    { "Heavenly", "Angelic", nil, "Angelic", 100003 }, { "StrongestSorcerer", "Sorcerer", nil, "Strongest Sorcerer", 100004 },
+    { "MonkeyKing", "Monkey King", nil, "MonkeyKing", 100005 }, { "Horseman", "Horseman", nil, "Horseman", 100006 },
+    { "Ascendent", "Ascendent", nil, "Ascendent", 100007 },
+}
+local ABILITY_MENU, MENU_TO_NAME = {}, {}
+for _, a in ipairs(ABILITIES) do
+    table.insert(ABILITY_MENU, a[2])
+    MENU_TO_NAME[a[2]] = a[1]
+end
+
+local function hits()
+    local r = replica()
+    if r and tonumber(r.Data.Hits) then return tonumber(r.Data.Hits) end
+    local ok, v = pcall(function()
+        return tonumber((LocalPlayer.PlayerGui["Game Interface"].Currency.Hits_Display.Count.Text:gsub("%D", "")))
+    end)
+    return ok and v or 0
+end
+local function currentAbility()
+    local c = char()
+    local a = c and c:GetAttribute("AbilityName")
+    if a then return a end
+    local r = replica()
+    return r and r.Data.CurrentAbility
+end
+local passCache = {}
+local function ownsPass(key)
+    local id = PASS[key]
+    if not id then return false end
+    if passCache[key] ~= nil then return passCache[key] end
+    local ok, v = pcall(function() return MarketplaceService:UserOwnsGamePassAsync(LocalPlayer.UserId, id) end)
+    passCache[key] = ok and v or false
+    return passCache[key]
+end
+local groupCache
+local function owns(a)
+    local name, _, need, pass = a[1], a[2], a[3], a[4]
+    if need then return hits() >= need end
+    local r = replica()
+    if r and type(r.Data.Abilities) == "table" and table.find(r.Data.Abilities, name) then return true end
+    if pass == "group" then
+        if groupCache == nil then
+            local ok, v = pcall(function() return LocalPlayer:IsInGroup(GROUP_ID) end)
+            groupCache = ok and v or false
+        end
+        return groupCache
+    end
+    if pass == "EarlyAccess" and r and type(r.Data.Gamepasses) == "table" and r.Data.Gamepasses.EarlyAccess then return true end
+    return ownsPass(pass)
+end
+local function norm(s) return (tostring(s):lower():gsub("[%s_]", "")) end
+
+---------------------------------------------------------------- world
+local function groundAt(pos)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { char() }
+    local hit = workspace:Raycast(pos + Vector3.new(0, 150, 0), Vector3.new(0, -400, 0), params)
+    return hit and hit.Position or pos
+end
+local function lobbyPos()
+    local l = workspace:FindFirstChild("Lobby")
+    local ok, p = pcall(function() return l:GetPivot().Position end)
+    if not ok then return nil end
+    return groundAt(p)
+end
+local function deployPad()
+    local l = workspace:FindFirstChild("Lobby")
+    local f = l and l:FindFirstChild("DeployParts")
+    if f then
+        for _, p in ipairs(f:GetChildren()) do if p:IsA("BasePart") then return p end end
+    end
+end
+local function spawnParts()
+    local gm = workspace:FindFirstChild("GameMap")
+    local f = gm and gm:FindFirstChild("Spawns")
+    local t = {}
+    for _, p in ipairs(f and f:GetChildren() or {}) do if p:IsA("BasePart") then table.insert(t, p) end end
+    return t
+end
+local function statueFor(name)
+    local f = workspace:FindFirstChild("ElementSelection")
+    for _, p in ipairs(f and f:GetChildren() or {}) do
+        if norm(p.Name) == norm(name) then return p end
+    end
+end
+local function tpTo(pos)
+    local r = hrp()
+    if r and pos then r.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0)) end
+end
+
+---------------------------------------------------------------- targets
+local function isFriend(p)
+    local ok, v = pcall(function() return LocalPlayer:IsFriendsWith(p.UserId) end)
+    return ok and v
+end
+local friendCache = {}
+local function friendly(p)
+    if not S.IgnoreFriends then return false end
+    if friendCache[p] == nil then friendCache[p] = isFriend(p) end
+    return friendCache[p]
+end
+Players.PlayerRemoving:Connect(function(p) friendCache[p] = nil end)
+local function validEnemy(p)
+    if p == LocalPlayer then return nil end
+    local c = p.Character
+    local r = c and c:FindFirstChild("HumanoidRootPart")
+    local h = c and c:FindFirstChildOfClass("Humanoid")
+    if not (r and h and h.Health > 0) then return nil end
+    if not deployed(c) then return nil end
+    if friendly(p) then return nil end
+    return c, r, h
+end
+local function getTarget(range)
+    local me = hrp()
+    if not me then return nil end
+    local best, bestScore
+    for _, p in ipairs(Players:GetPlayers()) do
+        local c, r, h = validEnemy(p)
+        if c then
+            local d = (r.Position - me.Position).Magnitude
+            if d <= range then
+                local score
+                if S.TargetMode == "Selected Player" then
+                    score = (p.Name == S.TargetPlayer or p.DisplayName == S.TargetPlayer) and 0 or nil
+                elseif S.TargetMode == "Lowest HP" then
+                    score = h.Health
+                else
+                    score = d
+                end
+                if score and (not bestScore or score < bestScore) then best, bestScore = { p = p, c = c, r = r, h = h, d = d }, score end
+            end
+        end
+    end
+    return best
+end
+
+---------------------------------------------------------------- M1
+local m1Busy, m1Fail = false, 0
+local function lastM1()
+    if not M.CU then return nil end
+    local ok, d = pcall(M.CU.GetCharacterData, char())
+    return ok and d and d.LastM1
+end
+local function canAttack()
+    if not (M.CbU and M.CbU.CharacterCanAttack) then return true end
+    local ok, v = pcall(M.CbU.CharacterCanAttack, char(), {})
+    return ok and v
+end
+local function m1()
+    if m1Busy or not alive() or not deployed() then return end
+    m1Busy = true
+    task.spawn(function()
+        if m1Mode == "module" then
+            local ready = canAttack()
+            local before = lastM1()
+            task.spawn(function() pcall(M.CC.UseM1, M.CC) end)
+            task.wait(0.12)
+            if ready then
+                if lastM1() == before then
+                    m1Fail = m1Fail + 1
+                    if m1Fail >= 6 then m1Mode = "click" notify("Auto M1", "Switched to click mode.", "Info") end
+                else
+                    m1Fail = 0
+                end
+            end
+        else
+            click()
+            task.wait(0.05)
+        end
+        m1Busy = false
+    end)
+end
+
+---------------------------------------------------------------- skills
+local function skillDef(slot)
+    if not (M.AM and M.AM.GetAbility) then return nil end
+    local c = char()
+    local ok, def, name = pcall(function()
+        local ab = M.AM.GetAbility(c)
+        local n = ab and ab.Order and ab.Order[slot]
+        if not n then return nil end
+        local skills = M.AM.GetSkills(c, c)
+        local sk = skills and skills[n]
+        if not (sk and sk.Definition) then return nil end
+        local d = sk.Definition.Type == "Variation" and sk.Definition or (sk.Definition.Variations and sk.Definition.Variations[sk:GetVariation(c)])
+        return d, n
+    end)
+    if ok then return def, name end
+end
+local function slotCount()
+    if not (M.AM and M.AM.GetAbility) then return 4 end
+    local ok, n = pcall(function() local ab = M.AM.GetAbility(char()) return ab and ab.Order and #ab.Order end)
+    return ok and n or 4
+end
+local function skillReady(slot)
+    if skillMode ~= "module" then return true end
+    local def, name = skillDef(slot)
+    if not def then return false end
+    local c = char()
+    local ok, ready = pcall(function()
+        if not M.CU.CheckTimestamp(c, "SKILL_" .. (def.CooldownName or name), def.Cooldown, nil, def.PersistentCooldown) then return false end
+        if M.CU.GetCharacterData(c).IsDashing then return false end
+        local st = M.CU.GetState(c)
+        local states = def.States
+        if type(states) == "table" then return table.find(states, st) ~= nil end
+        if type(states) == "string" then return st == states end
+        return st == "Free"
+    end)
+    return ok and ready
+end
+local lastSkill = {}
+local function useSkill(slot)
+    if not alive() or not deployed() then return false end
+    if os.clock() - (lastSkill[slot] or 0) < 0.25 then return false end
+    lastSkill[slot] = os.clock()
+    if skillMode == "module" then
+        local ok = pcall(M.AC.UseAbility, M.AC, slot)
+        if ok then return true end
+    end
+    pressKey(SLOT_KEYS[slot])
+    return true
+end
+local function findSlot(test)
+    for i = 1, slotCount() do
+        local def, name = skillDef(i)
+        if def and test(def, name) then return i end
+    end
+end
+local function dashSlot()
+    if skillMode ~= "module" then return 1 end
+    return findSlot(function(d) return d.AbilityType == "Dash" end)
+end
+local function blockSlot()
+    if currentAbility() ~= "Knight" then return nil end
+    if skillMode ~= "module" then return 3 end
+    return findSlot(function(_, n) return n == "Knight Block" end)
+end
+
+---------------------------------------------------------------- hitbox patches
+local m1Orig, dashOrig = {}, {}
+local DASH_SKILLS = { "Ice Slide", "Brawler Charge", "Flame Run Charge", "Horseman_Horse", "King Lunge", "Sword Strike" }
+local function applyReach()
+    if not M.M1Data or type(M.M1Data.Settings) ~= "table" then return end
+    local mult = S.ReachOn and S.Reach or 1
+    for _, st in ipairs(M.M1Data.Settings) do
+        if m1Orig[st] == nil then m1Orig[st] = st.HitboxSize or false end
+        if mult == 1 then
+            st.HitboxSize = m1Orig[st] or nil
+        else
+            st.HitboxSize = (m1Orig[st] or Vector3.new(5, 6, 6)) * mult
+        end
+    end
+    if sharedModules() then
+        for _, ab in pairs(M.AM._Abilities) do
+            local mods = type(ab) == "table" and ab.M1Modifiers
+            for _, st in ipairs(mods and mods.Settings or {}) do
+                if st.HitboxSize or m1Orig[st] then
+                    if m1Orig[st] == nil then m1Orig[st] = st.HitboxSize end
+                    st.HitboxSize = m1Orig[st] * mult
+                end
+            end
+        end
+    end
+end
+local function applyDashHitbox()
+    if not (M.AM and type(M.AM._Skills) == "table") then return end
+    local mult = S.DashHitboxOn and S.DashHitbox or 1
+    for _, n in ipairs(DASH_SKILLS) do
+        local sk = M.AM._Skills[n]
+        local d = sk and sk.Definition
+        if d and d.Type ~= "Variation" and d.Variations then d = nil end
+        if d and typeof(d.HitboxSize) == "Vector3" then
+            dashOrig[d] = dashOrig[d] or d.HitboxSize
+            d.HitboxSize = dashOrig[d] * mult
+        end
+    end
+end
+
+---------------------------------------------------------------- anti slow
+local SLOW_EFFECTS = { "Slow", "Slow2x", "ShadowSlow", "SlimeSlow", "BarrageStun", "HollowStun" }
+local slowOrig = {}
+local function applyAntiSlow()
+    if not (M.SEU and M.SEU.GetStatusEffect) then return end
+    for _, n in ipairs(SLOW_EFFECTS) do
+        local ok, e = pcall(M.SEU.GetStatusEffect, n)
+        if ok and type(e) == "table" then
+            if slowOrig[n] == nil then slowOrig[n] = { e.WalkSpeedModifier, e.SpeedModifier } end
+            if S.AntiSlow then
+                e.WalkSpeedModifier = 1
+                if e.SpeedModifier and e.SpeedModifier < 1 then e.SpeedModifier = 1 end
+            else
+                e.WalkSpeedModifier, e.SpeedModifier = slowOrig[n][1], slowOrig[n][2]
+            end
+        end
+    end
+end
+
+---------------------------------------------------------------- deploy / lobby
+local lastDeploy = 0
+local function doDeploy()
+    if os.clock() - lastDeploy < 2.5 then return end
+    local c = char()
+    if not (c and alive()) or c:GetAttribute("Deployed") or c:GetAttribute("StarMode") then return end
+    lastDeploy = os.clock()
+    if M.CharC and M.CharC.Deploy then
+        task.spawn(function() pcall(M.CharC.Deploy) end)
+        return
+    end
+    local pad, r = deployPad(), hrp()
+    if not (pad and r) then return end
+    if typeof(firetouchinterest) == "function" then
+        pcall(firetouchinterest, r, pad, 0)
+        task.wait()
+        pcall(firetouchinterest, r, pad, 1)
+    else
+        r.CFrame = pad.CFrame + Vector3.new(0, 3, 0)
+    end
+end
+local function inCombat()
+    local c = char()
+    local t = c and c:GetAttribute("LastDamageTime")
+    return t and now() - t <= 8.2 or false
+end
+local lastLobby = 0
+local function toLobby()
+    if not deployed() or inCombat() then return false end
+    if os.clock() - lastLobby < 1.5 then return true end
+    lastLobby = os.clock()
+    if M.CharC and M.CharC.ToLobby then
+        task.spawn(function() pcall(M.CharC.ToLobby) end)
+    else
+        pressKey(Enum.KeyCode.M)
+    end
+    return true
+end
+local function equip(name)
+    local j = jolt("SetAbility")
+    if j then pcall(j.Fire, j, name) return true end
+    local st = statueFor(name)
+    local prompt = st and st:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if prompt and typeof(fireproximityprompt) == "function" then
+        local r = hrp()
+        local back = r and r.CFrame
+        if r then r.CFrame = st.CFrame + Vector3.new(0, 4, 0) end
+        task.wait(0.25)
+        pcall(fireproximityprompt, prompt)
+        task.wait(0.2)
+        if r and back then r.CFrame = back end
+        return true
+    end
+    return false
+end
+
+---------------------------------------------------------------- face / stick
+local function face(target, smooth)
+    local r = hrp()
+    if not (r and target) then return end
+    local tp = target.Position
+    local look = Vector3.new(tp.X, r.Position.Y, tp.Z)
+    if (look - r.Position).Magnitude < 0.1 then return end
+    local goal = CFrame.lookAt(r.Position, look)
+    r.CFrame = smooth and r.CFrame:Lerp(goal, 0.35) or goal
+end
+local function behind(t, dist)
+    local cf = t.r.CFrame
+    local pos = cf.Position - cf.LookVector * dist
+    return CFrame.lookAt(pos, Vector3.new(cf.Position.X, pos.Y, cf.Position.Z))
+end
+
+---------------------------------------------------------------- combat state
+local current -- current target table
+local escaping = false
+local function farthestSpawn()
+    local best, bestD
+    for _, sp in ipairs(spawnParts()) do
+        local nearest = math.huge
+        for _, p in ipairs(Players:GetPlayers()) do
+            local c, r = validEnemy(p)
+            if c then nearest = math.min(nearest, (r.Position - sp.Position).Magnitude) end
+        end
+        if not bestD or nearest > bestD then best, bestD = sp, nearest end
+    end
+    return best
+end
+
+-- main combat loop
+task.spawn(function()
+    while not UNLOADED do
+        task.wait(pace(0.03))
+        pcall(function()
+            local c, r, h = char(), hrp(), hum()
+            if not (c and r and h and h.Health > 0) then current = nil return end
+            local aura = S.KillAura or S.AutoFarm
+            -- low hp escape
+            if S.LowHPEscape and deployed() then
+                if h.Health / math.max(h.MaxHealth, 1) * 100 <= S.EscapeHP then escaping = true end
+            elseif not deployed() then
+                escaping = false
+            end
+            if escaping then
+                current = nil
+                if not inCombat() then toLobby() return end
+                local sp = farthestSpawn()
+                if sp then
+                    if S.EscapeTP then tpTo(sp.Position) else h:MoveTo(sp.Position) end
+                end
+                return
+            end
+            if not deployed() then current = nil return end
+
+            local range = aura and S.AuraRange or (S.AutoSkills and S.SkillRange or 0)
+            if S.Stick then range = math.max(range, S.AuraRange) end
+            current = range > 0 and getTarget(range) or nil
+            local t = current
+
+            if aura and t then
+                local tp = S.AutoFarm and S.FarmTP or (not S.AutoFarm and S.AuraTP)
+                if not tp and S.AutoFarm and t.d > 8 then h:MoveTo(t.r.Position) end
+                if tp or S.FaceTarget or t.d <= 10 then face(t.r, S.FaceSmooth and not tp) end
+                local reach = 7 * (S.ReachOn and S.Reach or 1)
+                if tp or t.d <= reach then m1() end
+            elseif S.FaceTarget and t and t.d <= S.SkillRange then
+                face(t.r, S.FaceSmooth)
+            end
+
+            if S.AutoM1 and not aura then m1() end
+
+            if (S.AutoSkills or S.AutoFarm) and t and t.d <= S.SkillRange then
+                local ds = (S.AutoDodge or S.RagdollEscape) and S.SaveDash and dashSlot() or nil
+                local bs = S.AutoBlock and blockSlot() or nil
+                for _, key in ipairs(S.SkillSlots) do
+                    local i = SLOT_INDEX[key]
+                    if i and i <= slotCount() and i ~= ds and i ~= bs and skillReady(i) then
+                        local d = (t.r.Position - r.Position)
+                        local facing = r.CFrame.LookVector:Dot(Vector3.new(d.X, 0, d.Z).Unit) > 0.7
+                        if S.SkillCloseOnly and (t.d > S.SkillRange * 0.6 or not (facing or S.FaceTarget or aura)) then break end
+                        face(t.r, false)
+                        if useSkill(i) then task.wait(pace(0.12)) break end
+                    end
+                end
+            end
+        end)
+    end
+end)
+
+-- stick / teleport behind every frame
+RunService.Heartbeat:Connect(function()
+    if UNLOADED then return end
+    local t = current
+    if not t or escaping or not deployed() then return end
+    local r = hrp()
+    if not r or not t.r.Parent then return end
+    local aura = S.KillAura or S.AutoFarm
+    local tp = (S.AutoFarm and S.FarmTP) or (S.KillAura and not S.AutoFarm and S.AuraTP)
+    if S.Stick or (aura and tp) then
+        pcall(function() r.CFrame = behind(t, S.StickDist) end)
+    end
+end)
+
+---------------------------------------------------------------- dodge / block / ragdoll escape
+local attackFlash = {}
+local function onEnemyAttack(p)
+    attackFlash[p] = os.clock()
+    if not deployed() then return end
+    local c = p.Character
+    local er = c and c:FindFirstChild("HumanoidRootPart")
+    local r = hrp()
+    if not (er and r) or friendly(p) then return end
+    if (er.Position - r.Position).Magnitude > S.DodgeRange then return end
+    if S.AutoBlock then
+        local bs = blockSlot()
+        if bs and skillReady(bs) then useSkill(bs) return end
+    end
+    if S.AutoDodge then
+        local ds = dashSlot()
+        if ds and skillReady(ds) then useSkill(ds) end
+    end
+end
+local animConns = {}
+local function hookCharacter(p, c)
+    if p == LocalPlayer then return end
+    task.spawn(function()
+        local h = c:WaitForChild("Humanoid", 10)
+        local an = h and h:WaitForChild("Animator", 10)
+        if not an then return end
+        local con = an.AnimationPlayed:Connect(function(track)
+            if UNLOADED then return end
+            local pr = track.Priority
+            if pr == Enum.AnimationPriority.Action or pr == Enum.AnimationPriority.Action2
+                or pr == Enum.AnimationPriority.Action3 or pr == Enum.AnimationPriority.Action4 then
+                if c:GetAttribute("Deployed") then onEnemyAttack(p) end
+            end
+        end)
+        table.insert(animConns, con)
+    end)
+end
+local function hookPlayer(p)
+    if p == LocalPlayer then return end
+    if p.Character then hookCharacter(p, p.Character) end
+    table.insert(animConns, p.CharacterAdded:Connect(function(c) hookCharacter(p, c) end))
+end
+for _, p in ipairs(Players:GetPlayers()) do hookPlayer(p) end
+Players.PlayerAdded:Connect(hookPlayer)
+
+local function ragdollEscape()
+    task.wait(0.22)
+    local t0 = os.clock()
+    while os.clock() - t0 < 1.2 and not UNLOADED do
+        local c = char()
+        if not (c and c:GetAttribute("InRagdoll")) then return end
+        local ds = dashSlot()
+        if ds and skillReady(ds) then useSkill(ds) return end
+        task.wait(0.05)
+    end
+end
+local function hookMe(c)
+    c:GetAttributeChangedSignal("InRagdoll"):Connect(function()
+        if UNLOADED or not c:GetAttribute("InRagdoll") then return end
+        if S.RagdollEscape then task.spawn(ragdollEscape) end
+    end)
+end
+if LocalPlayer.Character then hookMe(LocalPlayer.Character) end
+LocalPlayer.CharacterAdded:Connect(hookMe)
+
+-- no knockback: zero the push the server sends, right after the game applies it
+do
+    local j = jolt("ApplyForce")
+    if j then
+        pcall(function()
+            j:Connect(function()
+                if not S.NoKnockback or UNLOADED then return end
+                task.defer(function()
+                    local r = hrp()
+                    if r then r.AssemblyLinearVelocity = Vector3.zero r.AssemblyAngularVelocity = Vector3.zero end
+                end)
+            end)
+        end)
+    end
+end
+
+---------------------------------------------------------------- movement
+local flyUp, flyDown = false, false
+UserInputService.InputBegan:Connect(function(i, gp)
+    if gp then return end
+    if i.KeyCode == Enum.KeyCode.Space then flyUp = true elseif i.KeyCode == Enum.KeyCode.LeftControl then flyDown = true end
+end)
+UserInputService.InputEnded:Connect(function(i)
+    if i.KeyCode == Enum.KeyCode.Space then flyUp = false elseif i.KeyCode == Enum.KeyCode.LeftControl then flyDown = false end
+end)
+UserInputService.JumpRequest:Connect(function()
+    if UNLOADED or not S.InfJump then return end
+    local h = hum()
+    if h and h.Health > 0 then
+        task.defer(function()
+            pcall(function()
+                h:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+                h:ChangeState(Enum.HumanoidStateType.Jumping)
+            end)
+        end)
+    end
+end)
+local baseWalk = StarterPlayer.CharacterWalkSpeed
+RunService.Heartbeat:Connect(function(dt)
+    if UNLOADED then return end
+    local r, h, c = hrp(), hum(), char()
+    if not (r and h and h.Health > 0) then return end
+    local md = h.MoveDirection
+    -- no knockback while ragdolled
+    if S.NoKnockback and c:GetAttribute("InRagdoll") then
+        local dashing = false
+        if M.CU then
+            local ok, d = pcall(M.CU.GetCharacterData, c)
+            dashing = ok and d and d.IsDashing or false
+        end
+        if not dashing then r.AssemblyLinearVelocity = Vector3.new(0, math.min(r.AssemblyLinearVelocity.Y, 0), 0) end
+    end
+    if S.FlyOn then
+        local cam = Camera
+        local vel = Vector3.zero
+        if md.Magnitude > 0 and cam then
+            local look = cam.CFrame.LookVector
+            local flat = Vector3.new(look.X, 0, look.Z)
+            local fwd = flat.Magnitude > 0 and md:Dot(flat.Unit) or 0
+            vel = md * S.FlySpeed + Vector3.new(0, look.Y * fwd * S.FlySpeed, 0)
+        end
+        if flyUp then vel = vel + Vector3.new(0, S.FlySpeed, 0) end
+        if flyDown then vel = vel - Vector3.new(0, S.FlySpeed, 0) end
+        if vel.Magnitude > 320 then vel = vel.Unit * 320 end
+        r.AssemblyLinearVelocity = vel
+        return
+    end
+    if md.Magnitude > 0 then
+        local ws = h.WalkSpeed
+        local want = ws
+        if S.SpeedOn then want = math.max(want, S.Speed) end
+        if S.AntiSlow and ws < baseWalk then want = math.max(want, baseWalk) end
+        if want > ws then r.CFrame = r.CFrame + md * (want - ws) * dt end
+    end
+end)
+RunService.Stepped:Connect(function()
+    if UNLOADED or not S.Noclip then return end
+    local c = char()
+    for _, p in ipairs(c and c:GetDescendants() or {}) do
+        if p:IsA("BasePart") then p.CanCollide = false end
+    end
+end)
+local killOrig = {}
+local function setAntiKill(on)
+    local f = workspace:FindFirstChild("KillBricks")
+    for _, p in ipairs(f and f:GetDescendants() or {}) do
+        if p:IsA("BasePart") then
+            if on then
+                if killOrig[p] == nil then killOrig[p] = p.CanTouch end
+                p.CanTouch = false
+            elseif killOrig[p] ~= nil then
+                p.CanTouch = killOrig[p]
+                killOrig[p] = nil
+            end
+        end
+    end
+end
+
+---------------------------------------------------------------- farm / rewards loop
+local function bestOwned()
+    local best, bestScore
+    for _, a in ipairs(ABILITIES) do
+        local score = a[5] or a[3] or 0
+        if (not bestScore or score > bestScore) and owns(a) then best, bestScore = a, score end
+    end
+    return best
+end
+task.spawn(function()
+    while not UNLOADED do
+        task.wait(pace(0.25))
+        pcall(function()
+            local c = char()
+            if not (c and alive()) then return end
+            if (S.AutoDeploy or S.AutoFarm) and not c:GetAttribute("Deployed") and not escaping then
+                local h = hum()
+                if not S.LowHPEscape or h.Health / math.max(h.MaxHealth, 1) >= 0.95 then doDeploy() end
+            end
+        end)
+    end
+end)
+local lastEquip = 0
+task.spawn(function()
+    while not UNLOADED do
+        task.wait(2)
+        pcall(function()
+            if S.AutoEquipBest and os.clock() - lastEquip > 6 and not inCombat() then
+                local a = bestOwned()
+                if a and currentAbility() ~= a[1] then
+                    lastEquip = os.clock()
+                    if equip(a[1]) then notify("Auto Equip", "Equipped " .. a[2] .. ".", "Success") end
+                end
+            end
+            local r = replica()
+            if S.AutoHitsOffer and r and not r.Data.UsedHitsOffer and (tonumber(r.Data.Hits) or 0) >= 550 then
+                local j = jolt("UseHitOffer")
+                if j then pcall(j.Fire, j) notify("Offer", "Claimed the Cursed trial.", "Success") end
+            end
+            if S.AutoLeaveOffer and (LocalPlayer:GetAttribute("IsFirstJoin") or LocalPlayer:GetAttribute("IsRetentionSession"))
+                and not LocalPlayer:GetAttribute("UsedLeaveOffer") then
+                local joined = LocalPlayer:GetAttribute("JoinTime") or 0
+                if now() - joined >= 46 then
+                    local j = jolt("UseLeaveOffer")
+                    if j then pcall(j.Fire, j, "The Hero") notify("Offer", "Claimed the free trial.", "Success") end
+                end
+            end
+            if S.AntiKill then setAntiKill(true) end
+        end)
+    end
+end)
+
+-- anti afk
+LocalPlayer.Idled:Connect(function()
+    if not S.AntiAFK or UNLOADED then return end
+    pcall(function() VirtualUser:CaptureController() VirtualUser:ClickButton2(Vector2.new()) end)
+end)
+
+---------------------------------------------------------------- stats HUD
+local hudGui, hudLabel
+local function setHUD(on)
+    if on and not hudGui then
+        hudGui = Instance.new("ScreenGui")
+        hudGui.Name = "SARHUB_Stats"
+        hudGui.ResetOnSpawn = false
+        hudGui.IgnoreGuiInset = true
+        hudGui.Parent = guiParent
+        hudLabel = Instance.new("TextLabel")
+        hudLabel.BackgroundColor3 = Color3.fromRGB(15, 15, 20)
+        hudLabel.BackgroundTransparency = 0.35
+        hudLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+        hudLabel.Font = Enum.Font.GothamMedium
+        hudLabel.TextSize = 13
+        hudLabel.TextXAlignment = Enum.TextXAlignment.Left
+        hudLabel.Size = UDim2.fromOffset(210, 96)
+        hudLabel.Position = UDim2.new(0, 10, 0.32, 0)
+        hudLabel.Parent = hudGui
+        local pad = Instance.new("UIPadding")
+        pad.PaddingLeft = UDim.new(0, 8)
+        pad.Parent = hudLabel
+        Instance.new("UICorner", hudLabel).CornerRadius = UDim.new(0, 8)
+    elseif not on and hudGui then
+        hudGui:Destroy()
+        hudGui, hudLabel = nil, nil
+    end
+end
+task.spawn(function()
+    while not UNLOADED do
+        task.wait(0.5)
+        if hudLabel then
+            pcall(function()
+                local r = replica()
+                local kills = r and r.Data.Kills or "?"
+                local deaths = r and r.Data.Deaths or "?"
+                hudLabel.Text = string.format("SARHUB Stats\nHits: %s\nKills: %s  Deaths: %s\nAbility: %s\nCharge: %s  %s",
+                    tostring(hits()), tostring(kills), tostring(deaths), tostring(currentAbility() or "?"),
+                    tostring(LocalPlayer:GetAttribute("AccumulatedHits") or 0),
+                    inCombat() and "In Combat" or (deployed() and "Deployed" or "Lobby"))
+            end)
+        end
+    end
+end)
+
+---------------------------------------------------------------- ESP
+local espFolder = Instance.new("Folder")
+espFolder.Name = "SARHUB_ESP"
+espFolder.Parent = guiParent
+local esp = {}
+local hasDrawing = typeof(Drawing) == "table" or typeof(Drawing) == "userdata"
+local function clearESP(p)
+    local e = esp[p]
+    if not e then return end
+    pcall(function() e.hl:Destroy() end)
+    pcall(function() e.bb:Destroy() end)
+    pcall(function() if e.line then e.line:Remove() end end)
+    esp[p] = nil
+end
+local function clearAllESP() for p in pairs(esp) do clearESP(p) end end
+Players.PlayerRemoving:Connect(clearESP)
+local function makeESP(p)
+    local e = {}
+    e.hl = Instance.new("Highlight")
+    e.hl.FillTransparency = 0.75
+    e.hl.OutlineTransparency = 0
+    e.hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    e.hl.Parent = espFolder
+    e.bb = Instance.new("BillboardGui")
+    e.bb.Size = UDim2.fromOffset(200, 44)
+    e.bb.StudsOffset = Vector3.new(0, 3.6, 0)
+    e.bb.AlwaysOnTop = true
+    e.bb.Parent = espFolder
+    e.tl = Instance.new("TextLabel")
+    e.tl.BackgroundTransparency = 1
+    e.tl.Size = UDim2.fromScale(1, 1)
+    e.tl.Font = Enum.Font.GothamBold
+    e.tl.TextSize = 13
+    e.tl.TextStrokeTransparency = 0.4
+    e.tl.TextColor3 = Color3.fromRGB(255, 255, 255)
+    e.tl.Parent = e.bb
+    if hasDrawing then
+        pcall(function()
+            e.line = Drawing.new("Line")
+            e.line.Thickness = 1.5
+            e.line.Visible = false
+        end)
+    end
+    esp[p] = e
+    return e
+end
+RunService.RenderStepped:Connect(function()
+    if UNLOADED then return end
+    local any = S.ESP or S.AttackWarn or S.Tracers
+    if not any then if next(esp) then clearAllESP() end return end
+    local me = hrp()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            local c = p.Character
+            local r = c and c:FindFirstChild("HumanoidRootPart")
+            local h = c and c:FindFirstChildOfClass("Humanoid")
+            if r and h and h.Health > 0 then
+                local e = esp[p] or makeESP(p)
+                local attacking = S.AttackWarn and attackFlash[p] and os.clock() - attackFlash[p] < 0.7
+                local col = attacking and Color3.fromRGB(255, 40, 40)
+                    or (deployed(c) and Color3.fromRGB(255, 170, 60) or Color3.fromRGB(120, 200, 255))
+                e.hl.Adornee = (S.ESP or attacking) and c or nil
+                e.hl.FillColor, e.hl.OutlineColor = col, col
+                e.bb.Adornee = S.ESP and r or nil
+                if S.ESP then
+                    local dist = me and math.floor((r.Position - me.Position).Magnitude) or 0
+                    local ab = S.AbilityESP and c:GetAttribute("AbilityName")
+                    e.tl.Text = string.format("%s%s\n%d/%d HP | %dm", p.DisplayName, ab and (" [" .. tostring(ab) .. "]") or "",
+                        math.floor(h.Health), math.floor(h.MaxHealth), dist)
+                    e.tl.TextColor3 = col
+                end
+                if e.line then
+                    local ok = false
+                    if S.Tracers and Camera then
+                        local v, on = Camera:WorldToViewportPoint(r.Position)
+                        if on then
+                            local vp = Camera.ViewportSize
+                            e.line.From = Vector2.new(vp.X / 2, vp.Y)
+                            e.line.To = Vector2.new(v.X, v.Y)
+                            e.line.Color = col
+                            ok = true
+                        end
+                    end
+                    e.line.Visible = ok
+                end
+            else
+                clearESP(p)
+            end
+        end
+    end
+end)
+
+---------------------------------------------------------------- lighting / fps
+local light0
+local function setFullbright(on)
+    pcall(function()
+        if on then
+            light0 = light0 or { Lighting.Brightness, Lighting.ClockTime, Lighting.GlobalShadows, Lighting.Ambient }
+            Lighting.Brightness, Lighting.ClockTime, Lighting.GlobalShadows, Lighting.Ambient = 2, 14, false, Color3.fromRGB(178, 178, 178)
+        elseif light0 then
+            Lighting.Brightness, Lighting.ClockTime, Lighting.GlobalShadows, Lighting.Ambient = table.unpack(light0)
+        end
+    end)
+end
+local fog0
+local function setNoFog(on)
+    pcall(function()
+        if on then
+            fog0 = fog0 or { Lighting.FogEnd }
+            Lighting.FogEnd = 1e6
+            for _, a in ipairs(Lighting:GetChildren()) do if a:IsA("Atmosphere") then a.Density = 0 end end
+        elseif fog0 then
+            Lighting.FogEnd = fog0[1]
+        end
+    end)
+end
+RunService.RenderStepped:Connect(function()
+    if UNLOADED then return end
+    if S.Fullbright then pcall(function() Lighting.ClockTime = 14 end) end
+end)
+local function fpsBoost()
+    pcall(function()
+        Lighting.GlobalShadows = false
+        for _, e in ipairs(Lighting:GetChildren()) do
+            if e:IsA("PostEffect") then pcall(function() e.Enabled = false end) end
+        end
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+    end)
+    local function strip(v)
+        if v:IsA("ParticleEmitter") or v:IsA("Trail") or v:IsA("Beam") or v:IsA("Smoke") or v:IsA("Fire") or v:IsA("Sparkles") then
+            pcall(function() v.Enabled = false end)
+        end
+    end
+    for _, name in ipairs({ "Effects", "VFX" }) do
+        local f = workspace:FindFirstChild(name)
+        if f then
+            for _, v in ipairs(f:GetDescendants()) do strip(v) end
+            f.DescendantAdded:Connect(function(v) task.defer(strip, v) end)
+        end
+    end
+    task.spawn(function()
+        local n = 0
+        for _, v in ipairs(workspace:GetDescendants()) do
+            strip(v)
+            if v:IsA("BasePart") then pcall(function() v.CastShadow = false end) end
+            n = n + 1
+            if n % 3000 == 0 then task.wait() end
+        end
+    end)
+    notify("FPS Boost", "Effects and shadows removed.", "Success")
+end
+
+---------------------------------------------------------------- servers
+local function hop(smallest)
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(game:HttpGet("https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"))
+    end)
+    local best
+    for _, s in ipairs(ok and data and data.data or {}) do
+        if s.id ~= game.JobId and s.playing < s.maxPlayers and s.playing > 0 then
+            if not smallest then best = s break end
+            if not best or s.playing < best.playing then best = s end
+        end
+    end
+    if best then pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, best.id, LocalPlayer) end)
+    else notify("Servers", "No other server found.", "Warning") end
+end
+local function playerNames()
+    local t = {}
+    for _, p in ipairs(Players:GetPlayers()) do if p ~= LocalPlayer then table.insert(t, p.Name) end end
+    if #t == 0 then t = { "(no players)" } end
+    return t
+end
+local function findPlayer(name)
+    for _, p in ipairs(Players:GetPlayers()) do if p.Name == name then return p end end
+end
+
+---------------------------------------------------------------- UI
+local Window = SAR:CreateWindow({
+    Title = "SARHUB | Ability Arena",
+    Subtitle = "Made by TheGreatSar on scriptblox.com",
+    Folder = "SARHUB_Ability_Arena",
+    ToggleKey = Enum.KeyCode.RightShift,
+})
+pcall(function() Window:SetAccent(Color3.fromRGB(255, 120, 50)) end)
+notifyFn = function(t, c, k) pcall(function() Window:Notify({ Title = t, Content = c, Desc = c, Type = k or "Info", Duration = 4 }) end) end
+local function safe(f) return function(...) local a = { ... } task.spawn(function() pcall(function() f(table.unpack(a)) end) end) end end
+local function T(ch, k, title, desc, extra)
+    toggles[k] = ch:Toggle({ Title = title, Desc = desc, Flag = k, Default = S[k] or false, Callback = safe(function(v)
+        S[k] = v
+        if extra then extra(v) end
+    end) })
+    return toggles[k]
+end
+local function SL(ch, k, title, desc, min, max, inc, extra)
+    sliders[k] = ch:Slider({ Title = title, Desc = desc, Min = min, Max = max, Increment = inc, Default = S[k], Flag = k,
+        Callback = safe(function(v) S[k] = v if extra then extra(v) end end) })
+    return sliders[k]
+end
+local function BT(ch, k, title, desc, extra)
+    dropdowns[k] = ch:Dropdown({ Title = title, Desc = desc, Values = { "Yes", "No" }, Default = S[k] and "Yes" or "No", Flag = k,
+        Callback = safe(function(v) S[k] = v == "Yes" if extra then extra(S[k]) end end) })
+    return dropdowns[k]
+end
+
+local modeBox
+local function applyMode(mode)
+    local p = PRESETS[mode]
+    if not p then return end
+    S.Mode = mode
+    for k, v in pairs(p) do
+        S[k] = v
+        if sliders[k] then pcall(function() sliders[k]:Set(v, true) end) end
+        if dropdowns[k] then pcall(function() dropdowns[k]:Set(type(v) == "boolean" and (v and "Yes" or "No") or v, true) end) end
+    end
+    applyReach()
+    applyDashHitbox()
+    pcall(function() modeBox:SetDesc(mode == "Legit" and "Legit: walks, turns smoothly, short reach."
+        or "Blatant: teleports behind targets, max reach.") end)
+    notify("Mode", mode .. " applied.", mode == "Legit" and "Success" or "Warning")
+end
+
+-- Combat
+local Cb = Window:Tab({ Title = "Combat" })
+local mdc = Cb:Channel("mode")
+dropdowns.Mode = mdc:Dropdown({ Title = "Mode", Desc = "Sets every combat and movement option.", Values = { "Legit", "Blatant" },
+    Default = S.Mode, Flag = "Mode", Callback = safe(function(v) applyMode(v) end) })
+SL(mdc, "Delay", "Action Delay", "0 is instant, higher is slower.", 0, 2, 0.05)
+modeBox = mdc:Paragraph({ Title = "Current Mode", Desc = "Blatant: teleports behind targets, max reach." })
+
+local kac = Cb:Channel("kill aura")
+T(kac, "KillAura", "Kill Aura", "Combos the nearest enemy.")
+BT(kac, "AuraTP", "Teleport Behind Target", "Teleports behind the target first.")
+SL(kac, "AuraRange", "Aura Range", "How far targets are picked.", 6, 500, 1)
+T(kac, "AutoM1", "Auto M1", "Clicks M1 nonstop.")
+T(kac, "Stick", "Stick To Target", "Stays glued behind the target.")
+SL(kac, "StickDist", "Stick Distance", "Studs behind the target.", 1, 8, 0.5)
+
+local skc = Cb:Channel("skills")
+T(skc, "AutoSkills", "Auto Skills", "Fires skills when they're ready.")
+skc:Dropdown({ Title = "Skill Slots", Desc = "Slots auto skills can use.", Values = { "Q", "E", "R", "F" }, Multi = true,
+    Default = S.SkillSlots, Flag = "SkillSlots", Callback = safe(function(v) S.SkillSlots = type(v) == "table" and v or { v } end) })
+SL(skc, "SkillRange", "Skill Range", "Fires skills inside this range.", 5, 120, 1)
+BT(skc, "SkillCloseOnly", "Close Range Only", "Only fires when close and facing.")
+
+local tgc = Cb:Channel("targeting")
+T(tgc, "FaceTarget", "Face Target", "Turns you toward your target.")
+BT(tgc, "FaceSmooth", "Smooth Turning", "Turns smoothly instead of snapping.")
+dropdowns.TargetMode = tgc:Dropdown({ Title = "Target Mode", Desc = "Who gets picked first.", Values = { "Nearest", "Lowest HP", "Selected Player" },
+    Default = S.TargetMode, Flag = "TargetMode", Callback = safe(function(v) S.TargetMode = v end) })
+local tpDD = tgc:Dropdown({ Title = "Selected Player", Desc = "Target for Selected Player mode.", Values = playerNames(),
+    Default = playerNames()[1], Flag = "TargetPlayer", Callback = safe(function(v) S.TargetPlayer = tostring(v) end) })
+tgc:Button({ Title = "Refresh Players", Desc = "Updates the player list.", Callback = safe(function() pcall(function() tpDD:Refresh(playerNames()) end) end) })
+T(tgc, "IgnoreFriends", "Ignore Friends", "Never attacks your friends.", function() friendCache = {} end)
+
+local hbc = Cb:Channel("hitboxes")
+T(hbc, "ReachOn", "M1 Reach", "Makes your M1 hitbox bigger.", function() applyReach() end)
+SL(hbc, "Reach", "Reach Size", "M1 hitbox multiplier.", 1, 3, 0.1, function() applyReach() end)
+T(hbc, "DashHitboxOn", "Dash Skill Hitbox", "Bigger hitboxes on charge skills.", function() applyDashHitbox() end)
+SL(hbc, "DashHitbox", "Dash Hitbox Size", "Charge skill hitbox multiplier.", 1, 3, 0.1, function() applyDashHitbox() end)
+
+local dfc = Cb:Channel("defense")
+T(dfc, "AutoDodge", "Auto Dodge", "Dashes away from incoming attacks.")
+SL(dfc, "DodgeRange", "Dodge Range", "How close an attacker must be.", 5, 40, 1)
+BT(dfc, "SaveDash", "Save Dash For Dodging", "Auto skills won't use your dash.")
+T(dfc, "RagdollEscape", "Ragdoll Escape", "Dashes out of ragdolls instantly.")
+T(dfc, "AutoBlock", "Auto Block", "Knight blocks incoming attacks.")
+T(dfc, "NoKnockback", "No Knockback", "Ignores knockback pushes.")
+T(dfc, "AntiSlow", "Anti Slow", "Removes slows on your side.", function() applyAntiSlow() end)
+
+-- Farm
+local Fm = Window:Tab({ Title = "Farm" })
+local frc = Fm:Channel("hits farm")
+T(frc, "AutoFarm", "Auto Farm Hits", "Deploys, fights and farms Hits.")
+BT(frc, "FarmTP", "Teleport Between Targets", "Teleports instead of walking.")
+T(frc, "AutoDeploy", "Auto Deploy", "Drops into the arena instantly.")
+frc:Button({ Title = "Deploy Now", Desc = "Drops you into the arena.", Callback = safe(function() lastDeploy = 0 doDeploy() end) })
+frc:Button({ Title = "Back To Lobby", Desc = "Returns to lobby when out of combat.", Callback = safe(function()
+    if not toLobby() then notify("Lobby", "Wait until you're out of combat.", "Warning") end
+end) })
+local esc = Fm:Channel("low hp escape")
+T(esc, "LowHPEscape", "Low HP Escape", "Escapes to the lobby when low.")
+SL(esc, "EscapeHP", "Escape HP %", "Escapes below this health.", 5, 80, 1)
+BT(esc, "EscapeTP", "Teleport Away", "Teleports away instead of running.")
+local abc = Fm:Channel("abilities")
+T(abc, "AutoEquipBest", "Auto Equip Best", "Equips your strongest owned ability.")
+local eqPick = "Wind"
+abc:Dropdown({ Title = "Ability", Desc = "Ability to equip.", Values = ABILITY_MENU, Default = "Wind", Flag = "EquipPick",
+    Callback = safe(function(v) eqPick = tostring(v) end) })
+abc:Button({ Title = "Equip Ability", Desc = "Equips the picked ability.", Callback = safe(function()
+    local name = MENU_TO_NAME[eqPick] or eqPick
+    for _, a in ipairs(ABILITIES) do
+        if a[1] == name and not owns(a) then notify("Equip", "You don't own " .. eqPick .. " yet.", "Warning") return end
+    end
+    if equip(name) then notify("Equip", "Equipped " .. eqPick .. ".", "Success") end
+end) })
+local ofc = Fm:Channel("offers")
+T(ofc, "AutoHitsOffer", "Claim Cursed Trial", "Claims the Hits offer trial.")
+T(ofc, "AutoLeaveOffer", "Claim Hero Trial", "Claims the free Hero trial.")
+T(ofc, "StatsHUD", "Stats HUD", "Shows Hits, kills and status.", function(v) setHUD(v) end)
+
+-- Movement
+local Mv = Window:Tab({ Title = "Movement" })
+local mvc = Mv:Channel("movement")
+T(mvc, "SpeedOn", "Speed", "Moves faster without velocity flags.")
+SL(mvc, "Speed", "Speed Amount", "Your movement speed.", 16, 320, 1)
+T(mvc, "FlyOn", "Fly", "Fly with Space and Ctrl.")
+SL(mvc, "FlySpeed", "Fly Speed", "Kept under the anti-fling limit.", 20, 320, 1)
+T(mvc, "InfJump", "Infinite Jump", "Jump again anytime, even midair.")
+T(mvc, "Noclip", "Noclip", "Walk through walls.")
+T(mvc, "AntiKill", "Anti Kill Bricks", "Kill bricks can't touch you.", function(v) setAntiKill(v) end)
+local tpc = Mv:Channel("teleports")
+tpc:Button({ Title = "Lobby", Desc = "Teleports you to the lobby.", Callback = safe(function() tpTo(lobbyPos()) end) })
+tpc:Button({ Title = "Deploy Pad", Desc = "Teleports you onto the deploy pad.", Callback = safe(function()
+    local p = deployPad() if p then tpTo(p.Position) end
+end) })
+tpc:Button({ Title = "Arena", Desc = "Deploys, then teleports to a spawn.", Callback = safe(function()
+    if not deployed() then
+        lastDeploy = 0
+        doDeploy()
+        local t0 = os.clock()
+        repeat task.wait(0.1) until deployed() or os.clock() - t0 > 6
+    end
+    local sp = spawnParts()
+    if #sp > 0 then tpTo(sp[math.random(1, #sp)].Position) end
+end) })
+local stPick = "Wind"
+tpc:Dropdown({ Title = "Ability Statue", Desc = "Statue to teleport to.", Values = ABILITY_MENU, Default = "Wind", Flag = "StatuePick",
+    Callback = safe(function(v) stPick = tostring(v) end) })
+tpc:Button({ Title = "Go To Statue", Desc = "Teleports to the picked statue.", Callback = safe(function()
+    local st = statueFor(MENU_TO_NAME[stPick] or stPick) or statueFor(stPick)
+    if st then tpTo(st.Position) else notify("Statue", "That statue isn't in the lobby.", "Warning") end
+end) })
+local plc = Mv:Channel("players")
+local plPick
+local plDD = plc:Dropdown({ Title = "Player", Desc = "Player to teleport to or watch.", Values = playerNames(), Default = playerNames()[1], Flag = "PlayerPick",
+    Callback = safe(function(v) plPick = tostring(v) end) })
+plc:Button({ Title = "Refresh Players", Desc = "Updates the player list.", Callback = safe(function() pcall(function() plDD:Refresh(playerNames()) end) end) })
+plc:Button({ Title = "TP To Player", Desc = "Teleports you to that player.", Callback = safe(function()
+    local p = plPick and findPlayer(plPick)
+    local r = p and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+    if r then tpTo(r.Position) else notify("Teleport", "Player not found.", "Warning") end
+end) })
+plc:Button({ Title = "Spectate Player", Desc = "Watches that player.", Callback = safe(function()
+    local p = plPick and findPlayer(plPick)
+    local h = p and p.Character and p.Character:FindFirstChildOfClass("Humanoid")
+    if h and Camera then Camera.CameraSubject = h end
+end) })
+plc:Button({ Title = "Stop Spectating", Desc = "Returns the camera to you.", Callback = safe(function()
+    local h = hum() if h and Camera then Camera.CameraSubject = h end
+end) })
+
+-- Visuals
+local Vis = Window:Tab({ Title = "Visuals" })
+local vc = Vis:Channel("esp")
+T(vc, "ESP", "Player ESP", "Name, HP and distance.")
+BT(vc, "AbilityESP", "Show Abilities", "Shows each enemy's ability.")
+T(vc, "AttackWarn", "Attack Warning", "Flashes red when enemies attack.")
+T(vc, "Tracers", "Tracers", "Lines to every player.")
+local vv = Vis:Channel("view")
+T(vv, "Fullbright", "Fullbright", "Bright lighting everywhere.", function(v) setFullbright(v) end)
+T(vv, "NoFog", "No Fog", "Removes fog and haze.", function(v) setNoFog(v) end)
+vv:Button({ Title = "FPS Boost", Desc = "Removes effects and shadows.", Callback = safe(fpsBoost) })
+
+-- Misc
+local Misc = Window:Tab({ Title = "Misc" })
+local sv = Misc:Channel("servers")
+sv:Button({ Title = "Rejoin", Desc = "Rejoins this server.", Callback = safe(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer) end) })
+sv:Button({ Title = "Server Hop", Desc = "Joins a different server.", Callback = safe(function() hop(false) end) })
+sv:Button({ Title = "Join Smallest Server", Desc = "Joins the emptiest server.", Callback = safe(function() hop(true) end) })
+local sup = Misc:Channel("your executor")
+local function supportText()
+    return string.format("M1: %s\nSkills: %s\nGame data: %s\nTracers: %s\nDeploy: %s",
+        m1Mode == "module" and "Game function" or "Click fallback",
+        skillMode == "module" and "Game function" or "Key fallback",
+        replica() and "Yes" or "GUI fallback",
+        hasDrawing and "Yes" or "No (needs Drawing)",
+        (M.CharC and "Game function") or (typeof(firetouchinterest) == "function" and "Touch") or "Teleport")
+end
+local supBox = sup:Paragraph({ Title = "Support", Desc = supportText() })
+task.spawn(function()
+    while not UNLOADED do
+        task.wait(10)
+        pcall(function() supBox:SetDesc(supportText()) end)
+    end
+end)
+local ms = Misc:Channel("script")
+T(ms, "AntiAFK", "Anti AFK", "Stops the idle kick.")
+T(ms, "Notifs", "Notifications", "Shows the script's pop-ups.")
+local KEEP = { Notifs = true, AntiAFK = true, IgnoreFriends = true, AbilityESP = true }
+local function panic()
+    for k, v in pairs(S) do
+        if type(v) == "boolean" and v and not KEEP[k] and toggles[k] then
+            S[k] = false
+            pcall(function() toggles[k]:Set(false) end)
+        end
+    end
+    current, escaping = nil, false
+    applyReach()
+    applyDashHitbox()
+    applyAntiSlow()
+    setAntiKill(false)
+    setFullbright(false)
+    setNoFog(false)
+    setHUD(false)
+    clearAllESP()
+    local h = hum()
+    if h and Camera then pcall(function() Camera.CameraSubject = h end) end
+    notify("Panic", "Everything is off.", "Warning")
+end
+ms:Button({ Title = "Panic", Desc = "Turns every feature off.", Callback = safe(panic) })
+local function unload()
+    panic()
+    UNLOADED = true
+    for _, c in ipairs(animConns) do pcall(function() c:Disconnect() end) end
+    pcall(function() espFolder:Destroy() end)
+    pcall(function() Window:Destroy() end)
+    pcall(function() if Window.Gui then Window.Gui:Destroy() end end)
+end
+ms:Button({ Title = "Unload Script", Desc = "Removes SARHUB completely.", Callback = safe(unload) })
+
+pcall(function()
+    Window.Right:Toggle({ Title = "Kill Aura", Default = false, Callback = safe(function(v) S.KillAura = v pcall(function() toggles.KillAura:Set(v, true) end) end) })
+    Window.Right:Toggle({ Title = "Auto Farm Hits", Default = false, Callback = safe(function(v) S.AutoFarm = v pcall(function() toggles.AutoFarm:Set(v, true) end) end) })
+    Window.Right:Toggle({ Title = "Auto Dodge", Default = false, Callback = safe(function(v) S.AutoDodge = v pcall(function() toggles.AutoDodge:Set(v, true) end) end) })
+    Window.Right:Button({ Title = "Panic", Callback = safe(panic) })
+end)
+
+pcall(function() Window:CreateSettingsTab() end)
+notify("SARHUB", "Loaded. Press RightShift to open.", "Success")
