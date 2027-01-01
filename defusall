@@ -1,0 +1,4922 @@
+--[[
+    TheGreatSar | HELMETCAM [SKINS] (PlaceId 124079485347539)
+    built on SAR UI (Sariscute/Sar-UI-Library, "second ver")
+
+    notes from the game file:
+      - the game runs on its own framework (ReplicatedStorage.Rocore). every system is a "service" the script can look up
+        by name (WeaponControl, HelmetCamera, Medic, Armor, Cases, Shop, Rounds and so on), and every request goes through
+        small packet modules. the script calls the game's own service functions, the same ones your buttons call.
+      - your game checks itself every 4 seconds (Shared.Utils.Keepsakes). it remembers the gun functions it cares about
+        (bullet spawn, recoil kick, muzzle, fire, spread, launch, travel, penetration) and reports any that changed.
+        the script never replaces any of those. Recoil Control changes the gun's recoil numbers instead.
+      - the game also has fake copies of its weapon and movement modules (RocoreRuntime.Systems). touching them is
+        reported, so the script never loads them.
+      - a Highlight inside another player's character is reported ("outlined"). the script's Glow sits in its own
+        hidden folder and point at the character from there.
+      - other players' characters are hidden from normal scripts: Player.Character is empty, the model is named "Model"
+        and the head gets a random name. the script uses the game's own lookup (Shared.Characters) to find them.
+      - every shot sends the muzzle position and a random seed, and the server rebuilds the spread itself. hits are
+        reported by you but checked against that. so spread, fire rate, ammo and damage are never touched.
+      - the camera: the game takes off last frame's shake (Camera - 1), the Roblox camera runs (Camera), the helmet camera
+        builds your view from it (Camera + 1) and the gun follows (Camera + 2). Aim Lock turns the camera in between,
+        so the gun, the bullets and the game's own look all follow it.
+      - your movement and position are checked on the server (MovementGuard), so nothing here teleports. walking uses
+        the game's own walking speed and goes around walls.
+      - staff: the two admin ids in Shared.CmdrConfig, the game's owner, server ranks (ServerAdmin attribute) and the
+        game's moderators. admins can watch any player with shot traces, and players can vote to kick.
+      - menu layout: Home (Mode, Difference), Aim, Weapon, Player, Visuals, Screen, Match, Progress, Misc. option names
+        changed from the last version, but the saved config keys are the same, so old configs still load.
+      - players the game flags get the "Ebb" attribute: everyone else's game hides them and the server can send them an
+        extra script.
+]]
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local genv = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(genv.SARHUB_HC_Unload) == "function" then
+    pcall(genv.SARHUB_HC_Unload)
+end
+
+-- writes how far startup got to a small text file, so a crash shows which step it happened in
+local Boot = {}
+local function boot(step)
+    Boot.At = Boot.At or os.clock()
+    Boot[#Boot + 1] = string.format("%.2fs  %s", os.clock() - Boot.At, step)
+    if typeof(writefile) == "function" then
+        pcall(writefile, "SARHUB_HC_startup.txt", table.concat(Boot, "\n"))
+    end
+end
+boot("script started")
+
+---------------------------------------------------------------- services
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting = game:GetService("Lighting")
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local PathfindingService = game:GetService("PathfindingService")
+local CollectionService = game:GetService("CollectionService")
+local UserInputService = game:GetService("UserInputService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+
+local LP = Players.LocalPlayer
+local FOLDER = "SARHUB_Helmetcam"
+
+if not ReplicatedStorage:WaitForChild("Rocore", 30) then
+    boot("game files not found")
+    return
+end
+
+local okLib, SAR = pcall(function()
+    return loadstring(game:HttpGet("https://raw.githubusercontent.com/Sariscute/Sar-UI-Library/main/second%20ver"))()
+end)
+if not okLib or type(SAR) ~= "table" then
+    boot("menu library failed: " .. tostring(SAR))
+    return
+end
+boot("menu library ready")
+
+---------------------------------------------------------------- settings
+
+local S = {
+    Mode = "Legit",
+    ActionDelay = 0,
+    Speed = 100,
+
+    -- aimbot
+    Aimbot = false, AimTrigger = "Right Click", AimPart = "Head", AimSmooth = 0.25, FirstSnap = 0.4, AimBarrel = true,
+    Prediction = true, PredictAmount = 1, DropFix = true, Sticky = true, SwitchDelay = 150, Priority = "Crosshair",
+    AimDistance = 800, AimShake = 1, Deadzone = 1, ArmorAim = true, PauseReload = true,
+    WallCheck = true, TeamCheck = true, VisibleParts = false, SkipDowned = true, SkipSurrendered = true, SkipFriends = false,
+    TargetNPCs = false,
+    FOVCircle = true, FOVFollow = "Mouse", FOV = 120, FOVFilled = false, FOVThick = 1.5, FOVSides = 48, FOVAlpha = 0.8,
+    TargetLine = false,
+    Triggerbot = false, TriggerDelay = 110, TriggerDistance = 800, AutoShoot = false,
+
+    -- gun
+    NoRecoil = false, RecoilLeft = 45, NoShake = false, ShakeLeft = 40, AutoReload = false, AutoFireMode = false,
+    CrouchShoot = false, AimWarn = false, AutoDodge = false, DodgeAngle = 5,
+    AutoThrow = false, ThrowRange = 60, ThrowGroup = 2, ThrowVisible = true,
+
+    -- survival
+    AutoGetUp = false, AutoGiveUp = false, AutoSprint = false, AutoTreatSelf = false, AutoTreatTeam = false,
+    TreatTeamOnly = true, AutoArmor = false,
+    AutoAmmo = false, AutoWeapons = false, AutoArmorPickup = false, WalkPickups = false, PickupRange = 60,
+
+    -- rewards
+    AutoOpenCases = false, AutoBuyCases = false, CaseTypes = { "Skin", "Charm" }, KeepMoney = 5000, SkipCaseAnim = false,
+    AutoBuyWeapons = false, BuyOrder = "Cheapest", AutoLoadout = false, Primary = "None", Secondary = "None",
+    SkinPick = "None", CharmPick = "None", CharmWeapon = "None", DancePick = "None",
+    AutoGifts = false, AutoGroup = false,
+
+    -- round
+    AutoVote = false, VoteMode = "Any", VoteMap = "Any", SkipShowcase = false, KickGuard = false, KickAlerts = false,
+    KillLog = false, HitLog = false,
+
+    -- world
+    NoPain = false, NoSuppress = false, NoRain = false, NoGrass = false, Fullbright = false, NoFog = false,
+    FOVChange = false, FOVValue = 100, FreeCam = false, AutoGates = false,
+
+    -- esp
+    ESP = false, BoxType = "2D", NameType = "Display Name", ShowName = true, ShowDistance = true, ShowWeapon = true,
+    ShowArmor = true, ShowCondition = true, ShowStreak = false, HealthBar = true, Tracers = false, TracerFrom = "Bottom",
+    Skeleton = false, HeadDot = false, LookLine = false, Arrows = false,
+    TeamColors = true, VisibleColors = false, EnemiesOnly = false, EspRange = 1000, TextSize = 13, EspRefresh = 0.05,
+    Chams = false, ChamsFill = 0.55, ChamsOutline = true,
+    NPCESP = false, CorpseESP = false, GrenadeESP = false, SpawnerESP = false, SupplyESP = false, ArmorGiverESP = false,
+    Radar = false, RadarSize = 160, RadarRange = 150,
+
+    -- misc
+    StaffWatch = false, StaffLeave = false, StaffPanic = false, StaffAction = "Notify", AntiAFK = false, LowEnd = false, No3D = false, Notify = true, Streamer = false,
+    AutoRejoin = false,
+}
+
+-- the Mode switch moves these sliders and toggles
+local PRESETS = {
+    Legit = { AimSmooth = 0.25, FirstSnap = 0.4, FOV = 120, TriggerDelay = 110, RecoilLeft = 45, ShakeLeft = 40, AimShake = 1,
+        SwitchDelay = 150, Deadzone = 1, ThrowGroup = 2, WalkPickups = false, AutoShoot = false, DodgeAngle = 5 },
+    Blatant = { AimSmooth = 1, FirstSnap = 1, FOV = 300, TriggerDelay = 0, RecoilLeft = 0, ShakeLeft = 0, AimShake = 0,
+        SwitchDelay = 0, Deadzone = 0, ThrowGroup = 1, WalkPickups = true, AutoShoot = true, DodgeAngle = 9 },
+}
+
+-- what each mode does, shown in the Difference channel next to the Mode switch
+local DIFFERENCE = {
+    { "Aim Lock", "Aim Speed 0.25, a 120 circle, a little hand shake, waits 150 ms between targets", "Instant snap, a 300 circle, no shake, no wait between targets" },
+    { "Crosshair Fire", "Waits 110 ms like a person before shooting", "Shoots instantly" },
+    { "Fire On Lock", "Off", "On, shoots whenever Aim Lock is lined up" },
+    { "Recoil Control", "Keeps 45% of the kick", "Removes all the kick" },
+    { "Steady Camera", "Keeps 40% of the shake", "Removes all the shake" },
+    { "Strafe Dodge", "Reacts to aim within 5 degrees of you, slower zigzags", "Reacts to aim within 9 degrees, faster zigzags" },
+    { "Auto Grenade", "Waits for 2 enemies standing together", "Throws at single enemies" },
+    { "Get Up Fast", "A short pause first, like a person", "The moment the game allows it" },
+    { "Self Heal", "Only heavy bleeding, and only when nobody near is shooting at you", "Every wound, right away" },
+    { "Wear Armor", "Only when no enemy is close", "Right away" },
+    { "Walk To Loot", "Off, loot is only taken when you're next to it", "On, walks to the closest loot" },
+    { "Loot Prompts", "Held for their full hold time, like a player", "Pressed instantly when your executor can" },
+}
+
+local ACCENT = Color3.fromRGB(255, 140, 40)
+local COLORS = {
+    FOV = ACCENT,
+    Enemy = Color3.fromRGB(255, 80, 80),
+    Team = Color3.fromRGB(90, 180, 255),
+    Visible = Color3.fromRGB(90, 255, 120),
+    Hidden = Color3.fromRGB(255, 80, 80),
+    Look = Color3.fromRGB(255, 230, 90),
+    Downed = Color3.fromRGB(255, 200, 60),
+    NPC = Color3.fromRGB(255, 120, 200),
+    Corpse = Color3.fromRGB(160, 160, 160),
+    Grenade = Color3.fromRGB(255, 60, 60),
+    Item = Color3.fromRGB(150, 230, 255),
+    Ammo = Color3.fromRGB(150, 255, 150),
+    Armor = Color3.fromRGB(200, 170, 255),
+    Warn = Color3.fromRGB(255, 70, 70),
+}
+
+local Stat = { Start = os.clock(), Kills = 0, Deaths = 0, Hits = 0, Treated = 0, Opened = 0, Bought = 0,
+    Gifts = 0, Pickups = 0, Throws = 0, GetUps = 0, StartMoney = nil, Status = "Idle" }
+local UI, Conns = {}, {}
+local alive, Loading = true, false
+local Window
+
+local function track(c)
+    Conns[#Conns + 1] = c
+    return c
+end
+
+local function blatant()
+    return S.Mode == "Blatant"
+end
+
+local function note(title, content, kind, time)
+    if S.Notify and Window and alive then
+        pcall(function()
+            Window:Notify({ Title = title, Content = content, Type = kind or "Info", Duration = time or 3 })
+        end)
+    end
+end
+
+local told = {}
+local function noteOnce(key, title, content, kind)
+    if not told[key] then
+        told[key] = true
+        note(title, content, kind or "Info", 5)
+    end
+end
+
+local timers = {}
+local function due(key, gap0)
+    if os.clock() - (timers[key] or -1e9) >= gap0 then
+        timers[key] = os.clock()
+        return true
+    end
+    return false
+end
+
+-- the Script Speed slider: 100 is instant, lower values stretch every wait the script makes
+local function gap(t)
+    local sp = math.clamp(S.Speed or 100, 1, 100)
+    return t * (100 / sp) + S.ActionDelay / 1000
+end
+
+local function flat(v)
+    v = Vector3.new(v.X, 0, v.Z)
+    return v.Magnitude > 0.01 and v.Unit or Vector3.zero
+end
+
+local function flatDist(a, b)
+    return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
+local function num(v, d)
+    return typeof(v) == "number" and v == v and v or (d or 0)
+end
+
+local function short(n)
+    n = num(n)
+    local units = { "", "K", "M", "B", "T" }
+    local i = 1
+    while math.abs(n) >= 1000 and i < #units do
+        n = n / 1000
+        i = i + 1
+    end
+    if i == 1 then
+        return tostring(math.floor(n))
+    end
+    return string.format("%.2f%s", n, units[i])
+end
+
+
+local function posOf(x)
+    if typeof(x) == "Vector3" then
+        return x
+    end
+    if typeof(x) ~= "Instance" then
+        return nil
+    end
+    if x:IsA("BasePart") then
+        return x.Position
+    end
+    if x:IsA("Attachment") then
+        return x.WorldPosition
+    end
+    if x:IsA("Model") then
+        local ok, p = pcall(function()
+            return x:GetPivot().Position
+        end)
+        return ok and p or nil
+    end
+    local part = x:FindFirstChildWhichIsA("BasePart", true)
+    return part and part.Position or nil
+end
+
+local function partOf(x)
+    if typeof(x) ~= "Instance" then
+        return nil
+    end
+    if x:IsA("BasePart") then
+        return x
+    end
+    if x:IsA("Model") and x.PrimaryPart then
+        return x.PrimaryPart
+    end
+    return x:FindFirstChildWhichIsA("BasePart", true)
+end
+
+-- a key for an instance that stays the same for its whole life (names repeat: every hidden body is called "Model")
+local Ids, NextId = setmetatable({}, { __mode = "k" }), 0
+local function uid(inst)
+    local id = Ids[inst]
+    if not id then
+        NextId = NextId + 1
+        id = "i" .. NextId
+        Ids[inst] = id
+    end
+    return id
+end
+
+local function tagged(tag)
+    local ok, list = pcall(CollectionService.GetTagged, CollectionService, tag)
+    return ok and list or {}
+end
+
+local function hum()
+    local c = LP.Character
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+local function root()
+    local c = LP.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function amAlive()
+    local c, h = LP.Character, hum()
+    return c ~= nil and h ~= nil and h.Health > 0 and root() ~= nil and c:GetAttribute("Corpse") ~= true
+end
+
+local function ragdolled()
+    local c = LP.Character
+    return c ~= nil and c:GetAttribute("Ragdolled") == true
+end
+
+---------------------------------------------------------------- executor support and the game's own modules
+
+local Env = {}
+local VIM
+
+-- some executors can only load the game's modules with the game's own thread level.
+-- the level the script started with is saved first and always put back, so the menu can still open after
+local START_ID = nil
+pcall(function()
+    START_ID = getthreadidentity()
+end)
+local function restoreId()
+    if START_ID and typeof(setthreadidentity) == "function" then
+        pcall(setthreadidentity, START_ID)
+    end
+end
+
+-- each load runs in its own thread and gets 2 seconds: a module that never answers is skipped instead of freezing the script
+local Hung = {}
+local function load(module)
+    if not module or Hung[module] then
+        return nil
+    end
+    local done, result = false, nil
+    task.spawn(function()
+        local ok, r = pcall(require, module)
+        -- only lower the level when it can be put back exactly
+        if not ok and START_ID and typeof(setthreadidentity) == "function" then
+            pcall(setthreadidentity, 2)
+            ok, r = pcall(require, module)
+            restoreId()
+        end
+        done, result = true, ok and r or nil
+    end)
+    local t = os.clock()
+    while not done and os.clock() - t < 2 do
+        task.wait()
+    end
+    restoreId()
+    if not done then
+        Hung[module] = true
+        boot("module did not answer: " .. module.Name)
+    end
+    return result
+end
+
+local function child(root0, path)
+    local x = root0
+    for _, name in ipairs(path) do
+        x = x and x:FindFirstChild(name)
+    end
+    return x
+end
+
+local M = {}
+local function feature(name, side, mod)
+    return child(ReplicatedStorage, { "RocoreRuntime", "Features", name, side, mod })
+end
+
+-- only real game systems: never anything in RocoreRuntime.Systems (the fake copies the game watches)
+local function modulePaths()
+    return {
+        Rocore = child(ReplicatedStorage, { "Rocore" }),
+        Characters = child(ReplicatedStorage, { "Shared", "Characters" }),
+        Cmdr = child(ReplicatedStorage, { "Shared", "CmdrConfig" }),
+        RoundStore = feature("Round", "Shared", "RoundStore"),
+        RoundConfig = feature("Round", "Shared", "RoundConfig"),
+        Profile = feature("Progression", "Shared", "PlayerProfile"),
+        Catalog = feature("Shop", "Shared", "ShopCatalog"),
+        ShopConfig = feature("Shop", "Shared", "ShopConfig"),
+        Cases = feature("Case", "Shared", "Cases"),
+        CaseConfig = feature("Case", "Shared", "CaseConfig"),
+        Skins = feature("Weapon", "Shared", "WeaponSkins"),
+        Charms = feature("Weapon", "Shared", "Charms"),
+        Enums = feature("Weapon", "Shared", "Enums"),
+        WeaponConfig = feature("Weapon", "Shared", "WeaponConfig"),
+        DamagePackets = feature("Damage", "Shared", "DamagePackets"),
+        DamageConfig = feature("Damage", "Shared", "DamageConfig"),
+        Vitals = feature("Damage", "Shared", "BodyVitals"),
+        Armor = feature("Armor", "Shared", "Armor"),
+        GrenadeConfig = feature("Grenade", "Shared", "GrenadeConfig"),
+        GrenadeHands = feature("Grenade", "Shared", "GrenadeHands"),
+        KillPackets = feature("KillNotice", "Shared", "KillNoticePackets"),
+        WeaponPackets = feature("Weapon", "Shared", "WeaponPackets"),
+        Hitbox = feature("Hitbox", "Shared", "HitboxConfig"),
+        VoteKickStore = feature("Scoreboard", "Shared", "VoteKickStore"),
+        MovePackets = feature("Movement", "Shared", "MovementPackets"),
+        CaseState = child(ReplicatedStorage, { "Client", "UI", "State", "CaseState" }),
+        SettingsState = child(ReplicatedStorage, { "Client", "UI", "State", "SettingsState" }),
+    }
+end
+
+-- a game service by name, the live table the game itself uses
+local Svc = {}
+local function svc(name)
+    local s = Svc[name]
+    if s ~= nil then
+        return s or nil
+    end
+    local R = M.Rocore
+    if type(R) ~= "table" or type(R.findService) ~= "function" then
+        return nil
+    end
+    local ok, r = pcall(R.findService, name)
+    if ok and type(r) == "table" then
+        Svc[name] = r
+        return r
+    end
+    return nil
+end
+
+
+local function scanEnv()
+    Env.files = typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
+    Env.fps = typeof(setfpscap) == "function"
+    Env.hui = typeof(gethui) == "function"
+    Env.drawing = typeof(Drawing) == "table" and typeof(Drawing.new) == "function"
+    Env.prompt = typeof(fireproximityprompt) == "function"
+    local ok, v = pcall(function()
+        return game:GetService("VirtualInputManager")
+    end)
+    VIM = ok and v or nil
+    Env.keys = VIM ~= nil
+    for name, mod in pairs(modulePaths()) do
+        if type(M[name]) ~= "table" then
+            local r = load(mod)
+            M[name] = type(r) == "table" and r or nil
+        end
+    end
+    table.clear(Svc)
+    -- the framework has to be the game's running one: a started Rocore with its weapon and camera services in it
+    Env.live = pcall(function()
+        assert(type(M.Rocore) == "table" and M.Rocore.isStarted())
+        local wc = svc("WeaponControl")
+        assert(wc and type(wc.setTrigger) == "function" and type(wc.muzzleCFrame) == "function")
+        assert(svc("HelmetCamera") ~= nil)
+    end)
+    if not Env.live then
+        table.clear(Svc)
+    end
+    -- the character lookup has to be the game's own copy: it knows the hidden bodies
+    Env.chars = false
+    local C = M.Characters
+    if type(C) == "table" and type(C.of) == "function" then
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LP and p.Character == nil then
+                local ok2, m = pcall(C.of, p)
+                if ok2 and typeof(m) == "Instance" then
+                    Env.chars = true
+                    break
+                end
+            end
+        end
+        if not Env.chars and #Players:GetPlayers() <= 1 then
+            Env.chars = true
+        end
+    end
+end
+
+boot("loading the game's modules")
+do
+    local t = os.clock()
+    local ok, err = pcall(scanEnv)
+    if not ok then
+        boot("module scan error: " .. tostring(err))
+    end
+    while not Env.live and os.clock() - t < 6 do
+        task.wait(0.5)
+        pcall(scanEnv)
+    end
+    restoreId()
+end
+boot("game modules: " .. (Env.live and "live" or "not reachable") .. ", characters: " .. (Env.chars and "live" or "fallback"))
+
+-- a store's value, the same way the game's screens read it
+local function storeGet(store, path)
+    if type(store) ~= "table" or type(store.get) ~= "function" then
+        return nil
+    end
+    local ok, v = pcall(store.get, store, path)
+    return ok and v or nil
+end
+
+local function profile()
+    local P = M.Profile
+    if type(P) ~= "table" or type(P.mine) ~= "function" then
+        return nil
+    end
+    local ok, v = pcall(P.mine)
+    return ok and type(v) == "table" and v or nil
+end
+
+---------------------------------------------------------------- wraps: a function in a game service is replaced and put back on unload
+
+-- every function here is one the game calls through its own table, and none is one the game's self-check remembers
+local Wrap = { List = {} }
+function Wrap.set(tbl, key, make)
+    if type(tbl) ~= "table" or type(tbl[key]) ~= "function" or not Env.live then
+        return false
+    end
+    for _, w in ipairs(Wrap.List) do
+        if w[1] == tbl and w[2] == key then
+            return true
+        end
+    end
+    local old = tbl[key]
+    local had = rawget(tbl, key) ~= nil
+    local new = make(old)
+    if not pcall(function()
+        tbl[key] = new
+    end) then
+        return false
+    end
+    Wrap.List[#Wrap.List + 1] = { tbl, key, old, new, had }
+    return true
+end
+function Wrap.back()
+    for i = #Wrap.List, 1, -1 do
+        local w = Wrap.List[i]
+        if rawget(w[1], w[2]) == w[4] then
+            pcall(function()
+                w[1][w[2]] = w[5] and w[3] or nil
+            end)
+        end
+        Wrap.List[i] = nil
+    end
+end
+
+-- values the script changes in the game's own tables, put back when the feature turns off or on unload
+local Saved = { List = {} }
+function Saved.set(tbl, key, value)
+    if type(tbl) ~= "table" then
+        return
+    end
+    local id = tostring(tbl) .. "/" .. tostring(key)
+    if not Saved.List[id] then
+        Saved.List[id] = { tbl, key, rawget(tbl, key) }
+    end
+    if tbl[key] ~= value then
+        pcall(function()
+            tbl[key] = value
+        end)
+    end
+end
+function Saved.get(tbl, key)
+    local s = type(tbl) == "table" and Saved.List[tostring(tbl) .. "/" .. tostring(key)]
+    if s then
+        return s[3]
+    end
+    return type(tbl) == "table" and tbl[key] or nil
+end
+function Saved.back(tbl, key)
+    local id = tostring(tbl) .. "/" .. tostring(key)
+    local s = Saved.List[id]
+    if s then
+        pcall(function()
+            s[1][s[2]] = s[3]
+        end)
+        Saved.List[id] = nil
+    end
+end
+function Saved.all()
+    for id, s in pairs(Saved.List) do
+        pcall(function()
+            s[1][s[2]] = s[3]
+        end)
+        Saved.List[id] = nil
+    end
+end
+
+---------------------------------------------------------------- your buttons: the game's own input handlers
+
+-- the game's handlers only read the input state (and, on release, which key it was)
+local FAKE_INPUT = { KeyCode = Enum.KeyCode.Unknown, UserInputType = Enum.UserInputType.None, Position = Vector3.zero,
+    Delta = Vector3.zero }
+local BEGIN, END = Enum.UserInputState.Begin, Enum.UserInputState.End
+
+local Act = { Trigger = false }
+
+
+local function weaponSession()
+    local wc = svc("WeaponControl")
+    local s = wc and wc.session
+    return type(s) == "table" and s or nil, wc
+end
+
+-- holds or lets go of the trigger, the same switch your fire button flips
+function Act.trigger(down)
+    local s, wc = weaponSession()
+    if not s then
+        Act.Trigger = false
+        return false
+    end
+    if down then
+        Act.Trigger = true
+        return (pcall(wc.setTrigger, s, true))
+    end
+    if Act.Trigger then
+        Act.Trigger = false
+        -- your own finger still on the button keeps it held
+        if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+            return true
+        end
+        return (pcall(wc.setTrigger, s, false))
+    end
+    return true
+end
+
+function Act.reload()
+    local s, wc = weaponSession()
+    if not (s and type(wc.onReloadInput) == "function") then
+        return false
+    end
+    pcall(wc.onReloadInput, s, true)
+    pcall(wc.onReloadInput, s, false)
+    return true
+end
+
+function Act.fireMode()
+    local s, wc = weaponSession()
+    if not (s and type(wc.onSelectorInput) == "function") then
+        return false
+    end
+    pcall(wc.onSelectorInput, s, true)
+    pcall(wc.onSelectorInput, s, false)
+    return true
+end
+
+function Act.releaseAll()
+    Act.trigger(false)
+end
+
+---------------------------------------------------------------- your tools (the Roblox backpack: guns, medical items, armor and grenades)
+
+local Tools = { Gun = nil }
+
+function Tools.all()
+    local out = {}
+    local bp = LP:FindFirstChildOfClass("Backpack")
+    for _, holder in ipairs({ LP.Character, bp }) do
+        if holder then
+            for _, t in ipairs(holder:GetChildren()) do
+                if t:IsA("Tool") then
+                    out[#out + 1] = t
+                end
+            end
+        end
+    end
+    return out
+end
+
+function Tools.held()
+    local c = LP.Character
+    return c and c:FindFirstChildOfClass("Tool") or nil
+end
+
+function Tools.isGun(t)
+    return t ~= nil and t:IsA("Tool") and (t:GetAttribute("WeaponId") ~= nil or t:FindFirstChild("SPH_Weapon") ~= nil)
+end
+
+function Tools.find(test)
+    for _, t in ipairs(Tools.all()) do
+        local ok, yes = pcall(test, t)
+        if ok and yes then
+            return t
+        end
+    end
+    return nil
+end
+
+function Tools.equip(t)
+    local h = hum()
+    if not (t and h) then
+        return false
+    end
+    if t.Parent == LP.Character then
+        return true
+    end
+    local held = Tools.held()
+    if Tools.isGun(held) then
+        Tools.Gun = held
+    end
+    return (pcall(h.EquipTool, h, t))
+end
+
+-- puts the gun you had back in your hands after a medical item, armor or a grenade
+function Tools.back()
+    local g = Tools.Gun
+    Tools.Gun = nil
+    if g and g.Parent and g.Parent ~= LP.Character and g:IsDescendantOf(LP) then
+        local h = hum()
+        if h then
+            pcall(h.EquipTool, h, g)
+        end
+    end
+end
+
+-- set while the script is using a medical item, armor or a grenade, so the other features wait
+local Busy = { Medic = false, Armor = false, Throw = false }
+local function busy()
+    return Busy.Medic or Busy.Armor or Busy.Throw
+end
+
+---------------------------------------------------------------- the people in the match (players through the game's own lookup, and bots)
+
+local function hiddenParent()
+    local ok, h = pcall(function()
+        return Env.hui and gethui() or game:GetService("CoreGui")
+    end)
+    return ok and h or LP:WaitForChild("PlayerGui")
+end
+
+local function shown(p)
+    if S.Streamer then
+        return "Player"
+    end
+    if typeof(p) ~= "Instance" then
+        return tostring(p)
+    end
+    return S.NameType == "Username" and p.Name or p.DisplayName
+end
+
+local DOWN_STATES = { PainKnockout = true, Crawling = true, Edge = true, Terminal = true, Dead = true }
+
+local World = { List = {}, At = -1, Hidden = {}, HiddenAt = -1e9, Friends = {}, Names = {}, NamesAt = -1e9 }
+
+-- the head: the game gives it a random name on other players, its lookup knows which part it is
+function World.head(m)
+    local C = M.Characters
+    if C and type(C.part) == "function" then
+        local ok, h = pcall(C.part, m, "Head")
+        if ok and typeof(h) == "Instance" and h:IsA("BasePart") then
+            return h
+        end
+    end
+    local h = m:FindFirstChild("Head")
+    if h and h:IsA("BasePart") then
+        return h
+    end
+    local torso = m:FindFirstChild("Torso") or m:FindFirstChild("UpperTorso")
+    local neck = torso and torso:FindFirstChild("Neck")
+    if neck and neck:IsA("Motor6D") and neck.Part1 then
+        return neck.Part1
+    end
+    return nil
+end
+
+-- without the game's lookup: hidden bodies are found by their humanoid's display name
+function World.hiddenScan()
+    if os.clock() - World.HiddenAt < 2 then
+        return
+    end
+    World.HiddenAt = os.clock()
+    local byName = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP then
+            byName[p.DisplayName] = p
+        end
+    end
+    table.clear(World.Hidden)
+    for _, m in ipairs(workspace:GetChildren()) do
+        if m:IsA("Model") and m ~= LP.Character and m:GetAttribute("Corpse") ~= true then
+            local h = m:FindFirstChildOfClass("Humanoid")
+            local p = h and byName[h.DisplayName]
+            if p then
+                World.Hidden[p] = m
+            end
+        end
+    end
+end
+
+function World.modelOf(p)
+    local C = M.Characters
+    if C and type(C.of) == "function" then
+        local ok, m = pcall(C.of, p)
+        if ok and typeof(m) == "Instance" then
+            return m
+        end
+    end
+    if p.Character then
+        return p.Character
+    end
+    World.hiddenScan()
+    return World.Hidden[p]
+end
+
+function World.playerOf(m)
+    local C = M.Characters
+    if C and type(C.playerOf) == "function" then
+        local ok, p = pcall(C.playerOf, m)
+        if ok and typeof(p) == "Instance" then
+            return p
+        end
+    end
+    for _, e in ipairs(World.List) do
+        if e.Model == m then
+            return e.Who
+        end
+    end
+    return Players:GetPlayerFromCharacter(m)
+end
+
+local function entity(who, m, npc)
+    local h = m:FindFirstChildOfClass("Humanoid")
+    if not h or h.Health <= 0 or m:GetAttribute("Corpse") == true then
+        return nil
+    end
+    local r = m:FindFirstChild("HumanoidRootPart")
+    local torso = m:FindFirstChild("Torso") or m:FindFirstChild("UpperTorso") or r
+    if not (r and torso) then
+        return nil
+    end
+    return { Who = who, Model = m, Npc = npc, Hum = h, Root = r, Torso = torso, Head = World.head(m) or torso,
+        Name = npc and m.Name or shown(who) }
+end
+
+function World.refresh()
+    if os.clock() - World.At < 0.1 then
+        return World.List
+    end
+    World.At = os.clock()
+    local list = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP then
+            local m = World.modelOf(p)
+            if m and m.Parent then
+                local e = entity(p, m, false)
+                if e then
+                    list[#list + 1] = e
+                end
+            end
+        end
+    end
+    local npcs = workspace:FindFirstChild("Npcs")
+    for _, m in ipairs(npcs and npcs:GetChildren() or {}) do
+        if m:IsA("Model") then
+            local e = entity(nil, m, true)
+            if e then
+                list[#list + 1] = e
+            end
+        end
+    end
+    World.List = list
+    return list
+end
+
+function World.ally(p)
+    if typeof(p) ~= "Instance" then
+        return false
+    end
+    if LP.Neutral or LP.Team == nil or p.Neutral then
+        return false
+    end
+    return p.Team == LP.Team
+end
+
+function World.enemy(e)
+    return e.Npc or not World.ally(e.Who)
+end
+
+function World.friend(p)
+    if typeof(p) ~= "Instance" then
+        return false
+    end
+    local f = World.Friends[p.UserId]
+    if f == nil then
+        local ok, r = pcall(LP.IsFriendsWith, LP, p.UserId)
+        f = ok and r == true
+        World.Friends[p.UserId] = f
+    end
+    return f
+end
+
+function World.state(e)
+    local st = e.Model:GetAttribute("BodyState")
+    return typeof(st) == "string" and st or "Normal"
+end
+
+function World.downed(e)
+    return e.Model:GetAttribute("BodyDown") == true or DOWN_STATES[World.state(e)] == true
+end
+
+function World.surrendered(e)
+    return e.Model:GetAttribute("Surrendered") == true
+end
+
+-- what they wear: the game writes it as "Slick:100,100|Helmet:100"
+function World.armor(e)
+    local text = e.Model:GetAttribute("Armor")
+    local out = { Helmet = false, Vest = false, List = {} }
+    if typeof(text) ~= "string" or text == "" then
+        return out
+    end
+    for piece in text:gmatch("[^|]+") do
+        local id = piece:match("^([^:]+)")
+        if id then
+            out.List[#out.List + 1] = id
+            local slot
+            local A = M.Armor
+            if A and type(A.itemOf) == "function" then
+                local ok, item = pcall(A.itemOf, id)
+                slot = ok and type(item) == "table" and item.slot or nil
+            end
+            slot = slot or (id:lower():find("helmet") and "helmet" or "vest")
+            if slot == "helmet" then
+                out.Helmet = true
+            else
+                out.Vest = true
+            end
+        end
+    end
+    return out
+end
+
+-- weapon names from the shop catalog the game sends
+function World.weaponName(id)
+    if typeof(id) ~= "string" then
+        return nil
+    end
+    if os.clock() - World.NamesAt > 10 then
+        World.NamesAt = os.clock()
+        local shop = svc("Shop")
+        for _, w in ipairs(shop and type(shop.catalog) == "table" and shop.catalog or {}) do
+            if type(w) == "table" and w.id then
+                World.Names[w.id] = w.name
+            end
+        end
+    end
+    return World.Names[id] or id
+end
+
+function World.weapon(e)
+    local rig = e.Model:FindFirstChild("WeaponRig")
+    local w = rig and rig:FindFirstChild("Weapon")
+    local id = w and w:GetAttribute("WeaponId")
+    if id then
+        return World.weaponName(id)
+    end
+    local t = e.Model:FindFirstChildOfClass("Tool")
+    if t then
+        return World.weaponName(t:GetAttribute("WeaponId") or t.Name)
+    end
+    return nil
+end
+
+-- 0 to 1: their blood from the game's body store when it's sent to you, otherwise their health
+function World.health(e)
+    if e.Who and M.Vitals then
+        local v = storeGet(M.Vitals, { "bodies", e.Who.UserId })
+        if type(v) == "table" and typeof(v.blood) == "number" then
+            return math.clamp(v.blood / 5000, 0, 1)
+        end
+    end
+    local h = e.Hum
+    return math.clamp(h.Health / math.max(h.MaxHealth, 1), 0, 1)
+end
+
+-- the aim points: the game's own hit zones (Hitbox.Shared.HitboxConfig)
+local ZONES = {
+    Head = { "Head", Vector3.new(0, 0.05, 0) },
+    Neck = { "Torso", Vector3.new(0, 1, 0) },
+    Chest = { "Torso", Vector3.new(0, 0.4, 0) },
+    Stomach = { "Torso", Vector3.new(0, -0.55, 0) },
+}
+local ZONE_ORDER = { "Head", "Neck", "Chest", "Stomach" }
+do
+    local ok, zones = pcall(function()
+        return M.Hitbox.zones
+    end)
+    for _, z in ipairs(ok and type(zones) == "table" and zones or {}) do
+        if type(z) == "table" and ZONES[z.name] and typeof(z.offset) == "Vector3" then
+            ZONES[z.name][2] = z.offset
+        end
+    end
+end
+
+function World.point(e, zone)
+    local z = ZONES[zone] or ZONES.Head
+    local part = z[1] == "Head" and e.Head or e.Torso
+    if not (part and part.Parent) then
+        return e.Torso.Position
+    end
+    return part.CFrame:PointToWorldSpace(z[2])
+end
+
+---------------------------------------------------------------- line of sight, by the game's own bullet rules
+
+local Ray = { Params = RaycastParams.new() }
+Ray.Params.FilterType = Enum.RaycastFilterType.Exclude
+Ray.Params.IgnoreWater = true
+
+function Ray.base()
+    local list = { LP.Character, workspace.CurrentCamera }
+    for _, n in ipairs({ "WeaponCasings", "BloodFX", "BloodSmears", "GrassBlades", "Grenades", "WatchOverlay", "ShadowCasters" }) do
+        local f = workspace:FindFirstChild(n)
+        if f then
+            list[#list + 1] = f
+        end
+    end
+    return list
+end
+
+-- true when a bullet carries on through this part (the game's Ballistics.passthrough rules)
+function Ray.through(part)
+    if CollectionService:HasTag(part, "BulletStop") then
+        return false
+    end
+    if CollectionService:HasTag(part, "BulletPassthrough") or CollectionService:HasTag(part, "BulletPierce")
+        or part.Name == "HumanoidRootPart" then
+        return true
+    end
+    local parent = part.Parent
+    if (parent and parent:IsA("Accoutrement")) or part.Transparency >= 1 then
+        return true
+    end
+    if not part.CanCollide and not (parent and parent:FindFirstChildOfClass("Humanoid")) then
+        return true
+    end
+    return part.Material == Enum.Material.Glass
+end
+
+-- what a straight line from `from` to `to` hits first: nil when clear, or the part
+function Ray.cast(from, to, extra)
+    local ignore = Ray.base()
+    for _, x in ipairs(extra or {}) do
+        ignore[#ignore + 1] = x
+    end
+    local dir = to - from
+    for _ = 1, 6 do
+        Ray.Params.FilterDescendantsInstances = ignore
+        local hit = workspace:Raycast(from, dir, Ray.Params)
+        if not hit then
+            return nil
+        end
+        if Ray.through(hit.Instance) then
+            ignore[#ignore + 1] = hit.Instance
+        else
+            return hit.Instance, hit.Position
+        end
+    end
+    return nil
+end
+
+function Ray.sees(from, to, model)
+    local hit = Ray.cast(from, to)
+    return hit == nil or (model ~= nil and hit:IsDescendantOf(model))
+end
+
+function Ray.clear(a, b)
+    local hit = Ray.cast(a + Vector3.new(0, 1.5, 0), b + Vector3.new(0, 1.5, 0), { workspace:FindFirstChild("Npcs") })
+    return hit == nil
+end
+
+function World.seen(e, part)
+    local cam = workspace.CurrentCamera
+    return cam ~= nil and Ray.sees(cam.CFrame.Position, (part or e.Head).Position, e.Model)
+end
+
+---------------------------------------------------------------- walking: your normal walk, around walls
+
+local Mover = { Goal = nil, Path = nil, Index = 1, PathAt = -1e9, PathFor = nil, Stuck = 0, LastPos = nil, Hold = false }
+
+function Mover.go(pos, reach, why)
+    if not pos then
+        Mover.Goal = nil
+        return false
+    end
+    local r = root()
+    if not r then
+        return false
+    end
+    if flatDist(r.Position, pos) <= (reach or 3) and math.abs(r.Position.Y - pos.Y) < 10 then
+        Mover.Goal = nil
+        return true
+    end
+    Mover.Goal = { Pos = pos, Reach = reach or 3, Why = why or "Walking" }
+    Stat.Status = why or "Walking"
+    return false
+end
+
+function Mover.clear()
+    Mover.Goal = nil
+    Mover.Path = nil
+    Mover.Hold = false
+end
+
+function Mover.compute(pos)
+    local r = root()
+    if not r or Mover.Computing then
+        return
+    end
+    Mover.Computing = true
+    task.spawn(function()
+        local path = PathfindingService:CreatePath({ AgentRadius = 1.8, AgentHeight = 5, AgentCanJump = true,
+            WaypointSpacing = 4 })
+        local ok = pcall(path.ComputeAsync, path, r.Position, pos)
+        if ok and path.Status == Enum.PathStatus.Success then
+            local wps = path:GetWaypoints()
+            local here = root() and root().Position or r.Position
+            local best, bestD = 1, nil
+            for i, wp in ipairs(wps) do
+                local d = flatDist(wp.Position, here)
+                if not bestD or d < bestD then
+                    best, bestD = i, d
+                end
+            end
+            Mover.Path = wps
+            Mover.Index = math.min(best + 1, #wps)
+        else
+            Mover.Path = nil
+            Mover.Index = 2
+        end
+        Mover.PathFor = pos
+        Mover.PathAt = os.clock()
+        Mover.Computing = false
+    end)
+end
+
+function Mover.walkDir()
+    local g = Mover.Goal
+    local r = root()
+    if not (g and r) then
+        return nil
+    end
+    local here = r.Position
+    if not Mover.PathFor or (Mover.PathFor - g.Pos).Magnitude > 4 or os.clock() - Mover.PathAt > 3 then
+        Mover.compute(g.Pos)
+    end
+    local h = hum()
+    local now = os.clock()
+    if not Mover.LastPos or now - (Mover.LastAt or 0) >= 0.7 then
+        if Mover.LastPos and (Mover.LastPos - here).Magnitude < 1 and not (Mover.Escape and now < Mover.Escape.Until) then
+            Mover.Stuck = 41
+        else
+            Mover.Stuck = 0
+        end
+        Mover.LastPos, Mover.LastAt = here, now
+    end
+    if Mover.Escape and now < Mover.Escape.Until then
+        return Mover.Escape.Dir
+    end
+    local wps = Mover.Path
+    -- stuck on a corner: a short step back and to the side, a jump and a fresh path
+    if Mover.Stuck > 40 then
+        Mover.Stuck = 0
+        Mover.PathAt = -1e9
+        if h then
+            h.Jump = true
+        end
+        local toward = g.Pos
+        if wps and wps[math.min(Mover.Index, #wps)] then
+            toward = wps[math.min(Mover.Index, #wps)].Position
+        end
+        local back = flat(here - toward)
+        local side = Vector3.new(-back.Z, 0, back.X) * (math.random() < 0.5 and -1 or 1)
+        Mover.Escape = { Dir = flat(back + side), Until = now + 0.35 }
+        return Mover.Escape.Dir
+    end
+    if wps and #wps >= 2 then
+        while Mover.Index < #wps and flatDist(wps[Mover.Index].Position, here) < 2.2 do
+            Mover.Index = Mover.Index + 1
+        end
+        local wp = wps[math.min(Mover.Index, #wps)]
+        if wp.Action == Enum.PathWaypointAction.Jump and h and flatDist(wp.Position, here) < 4 then
+            h.Jump = true
+        end
+        return flat(wp.Position - here)
+    end
+    if Ray.clear(here, g.Pos) then
+        return flat(g.Pos - here)
+    end
+    return nil
+end
+
+-- applied every physics step, after the game has read your keys, so it walks even while you hold a key
+function Mover.step()
+    local r = root()
+    if not r or not amAlive() or S.FreeCam or ragdolled() then
+        return
+    end
+    local dir
+    if Mover.Hold then
+        dir = Vector3.zero
+    elseif Mover.Dodge and Mover.Dodge() then
+        dir = Mover.Dodge()
+    elseif Mover.Goal then
+        dir = Mover.walkDir()
+    end
+    if dir then
+        pcall(LP.Move, LP, dir, false)
+    end
+end
+
+---------------------------------------------------------------- prompts: weapon spawners, ammo supplies and armor givers
+
+local Prompts = { Shown = {}, Used = {} }
+
+track(ProximityPromptService.PromptShown:Connect(function(p)
+    Prompts.Shown[p] = true
+end))
+track(ProximityPromptService.PromptHidden:Connect(function(p)
+    Prompts.Shown[p] = nil
+end))
+
+function Prompts.kind(p)
+    if p.Name == "SpawnerPrompt" then
+        return "weapon"
+    elseif p.Name == "SupplyPrompt" then
+        return "ammo"
+    end
+    local x = p.Parent
+    for _ = 1, 4 do
+        if not x then
+            break
+        end
+        if CollectionService:HasTag(x, "ArmorGiver") then
+            return "armor"
+        end
+        x = x.Parent
+    end
+    return nil
+end
+
+-- every spawner, supply and armor giver on the map, with its prompt
+function Prompts.spots()
+    local out = {}
+    for _, pair in ipairs({ { "WeaponSpawner", "weapon" }, { "AmmoSupply", "ammo" }, { "ArmorGiver", "armor" } }) do
+        for _, x in ipairs(tagged(pair[1])) do
+            local p = x:IsA("ProximityPrompt") and x or x:FindFirstChildWhichIsA("ProximityPrompt", true)
+            out[#out + 1] = { Inst = x, Prompt = p, Kind = pair[2], Pos = posOf(p and p.Parent or x) or posOf(x) }
+        end
+    end
+    return out
+end
+
+-- presses a prompt the way you would: holds it for its hold time (or the executor's instant press in Blatant)
+function Prompts.use(p)
+    if not (p and p.Parent and p.Enabled) or Prompts.Used[p] and os.clock() - Prompts.Used[p] < 2 then
+        return false
+    end
+    Prompts.Used[p] = os.clock()
+    if blatant() and Env.prompt then
+        pcall(fireproximityprompt, p)
+        return true
+    end
+    pcall(p.InputHoldBegin, p)
+    task.delay(math.max(p.HoldDuration, 0) + 0.06, function()
+        pcall(p.InputHoldEnd, p)
+    end)
+    return true
+end
+
+boot("part ready: world")
+
+---------------------------------------------------------------- aimbot: turns your real camera, and the gun follows it
+
+local GRAVITY = 34.335
+do
+    local ok, g = pcall(function()
+        local c = M.WeaponConfig
+        return c.gravityMetric * c.studsPerMetre * c.ballistics.dropScale
+    end)
+    if ok and typeof(g) == "number" and g > 0 then
+        GRAVITY = g
+    end
+end
+
+local Aim = { Target = nil, LockedAt = 0, LostAt = -1e9, Seen = {}, SeenAt = -1, Point = nil, Visible = false,
+    Throw = nil, Rand = {} }
+
+local MB1, MB2 = Enum.UserInputType.MouseButton1, Enum.UserInputType.MouseButton2
+
+local function touchOnly()
+    return UserInputService.TouchEnabled and not UserInputService.MouseEnabled
+end
+
+-- Right Click / Left Click / Always (on a phone: the aim button and the fire button)
+function Aim.held()
+    if S.AimTrigger == "Always" then
+        return true
+    end
+    local s = weaponSession()
+    if S.AimTrigger == "Right Click" then
+        if UserInputService:IsMouseButtonPressed(MB2) then
+            return true
+        end
+        return touchOnly() and s ~= nil and s.aiming == true
+    end
+    if UserInputService:IsMouseButtonPressed(MB1) then
+        return true
+    end
+    return touchOnly() and s ~= nil and s.triggerHeld == true
+end
+
+function Aim.center()
+    local cam = workspace.CurrentCamera
+    if S.FOVFollow == "Mouse" and not touchOnly() then
+        return UserInputService:GetMouseLocation()
+    end
+    return cam.ViewportSize / 2
+end
+
+local function screen(p)
+    local cam = workspace.CurrentCamera
+    local sp, on = cam:WorldToViewportPoint(p)
+    return Vector2.new(sp.X, sp.Y), on and sp.Z > 0, sp.Z
+end
+
+function Aim.valid(e, from)
+    if not (e and e.Model.Parent and e.Hum.Health > 0) or e.Model:GetAttribute("Corpse") == true then
+        return false
+    end
+    if e.Npc then
+        if not S.TargetNPCs then
+            return false
+        end
+    else
+        if S.TeamCheck and World.ally(e.Who) then
+            return false
+        end
+        if S.SkipFriends and World.friend(e.Who) then
+            return false
+        end
+    end
+    if S.SkipDowned and World.downed(e) then
+        return false
+    end
+    if S.SkipSurrendered and World.surrendered(e) then
+        return false
+    end
+    return (e.Root.Position - from).Magnitude <= S.AimDistance
+end
+
+-- which hit zone to aim at: the Aim Part, moved off armor when Aim Around Armor is on
+function Aim.zone(e)
+    local z = S.AimPart
+    if z == "Random" then
+        z = Aim.Rand[e.Model]
+        if not z then
+            z = ZONE_ORDER[math.random(1, 3)]
+            Aim.Rand[e.Model] = z
+        end
+    elseif z == "Closest" then
+        local c, best, bestD = Aim.center(), "Head", nil
+        for _, name in ipairs(ZONE_ORDER) do
+            local s, on = screen(World.point(e, name))
+            if on then
+                local d = (s - c).Magnitude
+                if not bestD or d < bestD then
+                    best, bestD = name, d
+                end
+            end
+        end
+        z = best
+    end
+    if S.ArmorAim then
+        local a = World.armor(e)
+        if z == "Head" and a.Helmet then
+            z = "Neck"
+        elseif (z == "Chest" or z == "Stomach") and a.Vest then
+            z = a.Helmet and "Neck" or "Head"
+        end
+    end
+    return z
+end
+
+-- the point to aim at, moved to a part you can see when Visible Parts Only is on
+function Aim.spot(e, from)
+    local z = Aim.zone(e)
+    local p = World.point(e, z)
+    if S.WallCheck and S.VisibleParts and not Ray.sees(from, p, e.Model) then
+        for _, name in ipairs(ZONE_ORDER) do
+            local q = World.point(e, name)
+            if name ~= z and Ray.sees(from, q, e.Model) then
+                return q, true
+            end
+        end
+        return p, false
+    end
+    return p, nil
+end
+
+-- leads a moving target by the bullet's flight time and lifts the aim for bullet drop (the gun's own numbers)
+function Aim.lead(e, p, from)
+    local s = weaponSession()
+    local prof = s and s.profile
+    local speed = prof and num(prof.muzzleSpeed) > 0 and prof.muzzleSpeed or 1400
+    local t = (p - from).Magnitude / speed
+    if S.Prediction then
+        local v = e.Root.AssemblyLinearVelocity
+        p = p + Vector3.new(v.X, v.Y * 0.5, v.Z) * t * S.PredictAmount
+    end
+    if S.DropFix and (not prof or prof.bulletDrop ~= false) then
+        p = p + Vector3.new(0, 0.5 * GRAVITY * t * t, 0)
+    end
+    return p
+end
+
+function Aim.visibleCheck(e, from)
+    if not S.WallCheck then
+        return true
+    end
+    local now = os.clock()
+    local s = Aim.Seen[e.Model]
+    if s and now - s[2] < 0.08 then
+        return s[1]
+    end
+    local yes = Ray.sees(from, e.Head.Position, e.Model) or Ray.sees(from, e.Torso.Position, e.Model)
+    Aim.Seen[e.Model] = { yes, now }
+    return yes
+end
+
+function Aim.pick(from)
+    local c = Aim.center()
+    local best, bestScore
+    for _, e in ipairs(World.refresh()) do
+        if Aim.valid(e, from) then
+            local sp, on = screen(e.Head.Position)
+            local sd = on and (sp - c).Magnitude or math.huge
+            if sd <= S.FOV and Aim.visibleCheck(e, from) then
+                local score
+                if S.Priority == "Distance" then
+                    score = (e.Root.Position - from).Magnitude
+                elseif S.Priority == "Unarmored" then
+                    local a = World.armor(e)
+                    score = sd + (a.Vest and 600 or 0) + (a.Helmet and 300 or 0)
+                elseif S.Priority == "Wounded" then
+                    score = World.health(e) * 1000 + sd * 0.1
+                else
+                    score = sd
+                end
+                if not bestScore or score < bestScore then
+                    best, bestScore = e, score
+                end
+            end
+        end
+    end
+    return best
+end
+
+function Aim.reset()
+    Aim.Target = nil
+    Aim.Point = nil
+end
+
+-- turns the camera so `want` lines up with `look`, by `k` of the way; roll stays level like the game keeps it
+local function turnCamera(look, want, k)
+    local cam = workspace.CurrentCamera
+    local cf = cam.CFrame
+    local dot = math.clamp(look:Dot(want), -1, 1)
+    local ang = math.acos(dot)
+    local axis = look:Cross(want)
+    if axis.Magnitude < 1e-6 or ang < 1e-5 then
+        return ang
+    end
+    local rot = CFrame.fromAxisAngle(axis.Unit, ang * math.clamp(k, 0, 1))
+    local newLook = rot:VectorToWorldSpace(cf.LookVector)
+    if math.abs(newLook.Y) > 0.995 then
+        return ang
+    end
+    cam.CFrame = CFrame.lookAt(cf.Position, cf.Position + newLook)
+    return ang
+end
+
+local function smoothK(v, dt)
+    v = math.clamp(v, 0.01, 1)
+    if v >= 1 then
+        return 1
+    end
+    return 1 - (1 - v) ^ (math.clamp(dt, 0, 0.1) * 60)
+end
+
+-- runs between the game's shake removal and the helmet camera, so the game builds your view from the turned camera
+function Aim.step(dt)
+    local cam = workspace.CurrentCamera
+    if not cam or cam.CameraType ~= Enum.CameraType.Custom then
+        return
+    end
+    local helmet = svc("HelmetCamera")
+    if helmet and type(helmet.freeLooking) == "function" then
+        local ok, yes = pcall(helmet.freeLooking)
+        if ok and yes then
+            return
+        end
+    end
+    -- a grenade or snowball throw: the camera goes to the throw angle
+    if Aim.Throw then
+        turnCamera(cam.CFrame.LookVector, Aim.Throw, blatant() and 1 or smoothK(0.35, dt))
+        return
+    end
+    if not S.Aimbot or not amAlive() or busy() or S.FreeCam then
+        Aim.reset()
+        return
+    end
+    local s, wc = weaponSession()
+    if not s or (S.PauseReload and s.reloading) then
+        Aim.reset()
+        return
+    end
+    if not Aim.held() then
+        Aim.reset()
+        return
+    end
+    local from = cam.CFrame.Position
+    local t = Aim.Target
+    if t then
+        local keep = Aim.valid(t, from) and Aim.visibleCheck(t, from)
+        if keep and not S.Sticky then
+            local sp, on = screen(t.Head.Position)
+            keep = on and (sp - Aim.center()).Magnitude <= S.FOV * 1.4
+        end
+        if not keep then
+            Aim.reset()
+            Aim.LostAt = os.clock()
+            t = nil
+        end
+    end
+    if not t then
+        if (os.clock() - Aim.LostAt) * 1000 < S.SwitchDelay then
+            return
+        end
+        t = Aim.pick(from)
+        if not t then
+            return
+        end
+        Aim.Target = t
+        Aim.LockedAt = os.clock()
+    end
+    local origin, look = from, cam.CFrame.LookVector
+    if S.AimBarrel and type(wc.muzzleCFrame) == "function" then
+        local ok, m = pcall(wc.muzzleCFrame, s)
+        if ok and typeof(m) == "CFrame" then
+            origin, look = m.Position, m.LookVector
+        end
+    end
+    local p, seen = Aim.spot(t, from)
+    Aim.Visible = seen ~= false
+    p = Aim.lead(t, p, origin)
+    if S.AimShake > 0 and not blatant() then
+        local c = os.clock() * 1.7
+        p = p + Vector3.new(math.noise(c, 1), math.noise(c, 2), math.noise(c, 3)) * 0.12 * S.AimShake
+    end
+    Aim.Point = p
+    local want = (p - origin)
+    if want.Magnitude < 0.5 then
+        return
+    end
+    want = want.Unit
+    local ang = math.acos(math.clamp(look:Dot(want), -1, 1))
+    if math.deg(ang) < S.Deadzone * 0.1 then
+        return
+    end
+    local first = os.clock() - Aim.LockedAt < 0.25
+    turnCamera(look, want, smoothK(first and S.FirstSnap or S.AimSmooth, dt))
+end
+
+---------------------------------------------------------------- triggerbot and auto shoot: the game's own trigger, fired down the real barrel
+
+local Trig = { OnAt = nil, LastPull = 0 }
+
+function Trig.entityOf(part)
+    local m = part
+    for _ = 1, 5 do
+        m = m and m.Parent
+        if m and m:IsA("Model") and m:FindFirstChildOfClass("Humanoid") then
+            for _, e in ipairs(World.refresh()) do
+                if e.Model == m then
+                    return e
+                end
+            end
+            return nil
+        end
+    end
+    return nil
+end
+
+function Trig.release()
+    Trig.OnAt = nil
+    if Act.Trigger then
+        Act.trigger(false)
+    end
+end
+
+function Trig.step()
+    local s, wc = weaponSession()
+    if not s or not amAlive() or busy() or S.FreeCam or s.reloading then
+        Trig.release()
+        return
+    end
+    local ok, m = pcall(wc.muzzleCFrame, s)
+    if not ok or typeof(m) ~= "CFrame" then
+        Trig.release()
+        return
+    end
+    local want = false
+    if S.Triggerbot then
+        local hit = Ray.cast(m.Position, m.Position + m.LookVector * S.TriggerDistance)
+        local e = hit and Trig.entityOf(hit)
+        want = e ~= nil and Aim.valid(e, m.Position)
+    end
+    if not want and S.AutoShoot and S.Aimbot and Aim.Target and Aim.Point and Aim.Visible then
+        local to = Aim.Point - m.Position
+        local along = to:Dot(m.LookVector)
+        if along > 0 and along <= S.TriggerDistance then
+            local off = (to - m.LookVector * along).Magnitude
+            want = off < math.max(0.9, along * 0.012)
+        end
+    end
+    if not want then
+        Trig.release()
+        return
+    end
+    Trig.OnAt = Trig.OnAt or os.clock()
+    if (os.clock() - Trig.OnAt) * 1000 < S.TriggerDelay then
+        return
+    end
+    -- semi-auto guns let go after each shot: press again (Legit waits a little between presses)
+    if not s.triggerHeld then
+        local wait0 = blatant() and 0 or math.max(0.07, S.TriggerDelay / 2000)
+        if os.clock() - Trig.LastPull >= wait0 then
+            Trig.LastPull = os.clock()
+            Act.trigger(true)
+        end
+    end
+end
+
+---------------------------------------------------------------- gun and camera settings: the gun's own recoil numbers, and the helmet camera's shake
+
+local Mods = { Orig = setmetatable({}, { __mode = "k" }), Installed = false }
+
+local RECOIL_KEYS = { recoil = { "vertical", "horizontal", "camShake" }, gunRecoil = { "vertical", "horizontal", "punchMultiplier" } }
+
+function Mods.scale(prof, k)
+    if type(prof) ~= "table" then
+        return
+    end
+    local o = Mods.Orig[prof]
+    if not o then
+        if k == 1 then
+            return
+        end
+        o = {}
+        for group, keys in pairs(RECOIL_KEYS) do
+            local t = prof[group]
+            if type(t) == "table" then
+                o[group] = {}
+                for _, key0 in ipairs(keys) do
+                    o[group][key0] = t[key0]
+                end
+            end
+        end
+        Mods.Orig[prof] = o
+    end
+    for group, vals in pairs(o) do
+        local t = prof[group]
+        if type(t) == "table" then
+            for key0, v in pairs(vals) do
+                if typeof(v) == "number" then
+                    pcall(function()
+                        t[key0] = v * k
+                    end)
+                end
+            end
+        end
+    end
+    if k == 1 then
+        Mods.Orig[prof] = nil
+    end
+end
+
+function Mods.restoreAll()
+    for prof in pairs(Mods.Orig) do
+        Mods.scale(prof, 1)
+    end
+end
+
+-- the camera wraps: shake, blasts, suppression, turn blur and pain screens. each checks its toggle every call
+function Mods.install()
+    if Mods.Installed or not Env.live then
+        return
+    end
+    Mods.Installed = true
+    local helmet = svc("HelmetCamera")
+    Wrap.set(helmet, "shakeScale", function(old)
+        return function(...)
+            local v = old(...)
+            if alive and S.NoShake and typeof(v) == "number" then
+                return v * (S.ShakeLeft / 100)
+            end
+            return v
+        end
+    end)
+    Wrap.set(helmet, "kick", function(old)
+        return function(a, b, c, ...)
+            if alive and S.NoShake then
+                local k = S.ShakeLeft / 100
+                if k <= 0 then
+                    return
+                end
+                return old(typeof(a) == "Vector3" and a * k or a, num(b) * k, num(c) * k, ...)
+            end
+            return old(a, b, c, ...)
+        end
+    end)
+    Wrap.set(helmet, "blast", function(old)
+        return function(n, ...)
+            if alive and S.NoShake then
+                local k = S.ShakeLeft / 100
+                if k <= 0 then
+                    return
+                end
+                return old(num(n) * k, ...)
+            end
+            return old(n, ...)
+        end
+    end)
+    Wrap.set(helmet, "suppress", function(old)
+        return function(...)
+            if alive and S.NoSuppress then
+                return
+            end
+            return old(...)
+        end
+    end)
+    Wrap.set(helmet, "updateBlur", function(old)
+        return function(a, b, ...)
+            if alive and S.NoPain then
+                return old(0, b, ...)
+            end
+            return old(a, b, ...)
+        end
+    end)
+    local dmg = svc("Damage")
+    Wrap.set(dmg, "exposure", function(old)
+        return function(...)
+            if alive and S.NoPain and dmg.deadAt == nil then
+                return 0, 0, 0, 0
+            end
+            return old(...)
+        end
+    end)
+    local conc = svc("Concussion")
+    Wrap.set(conc, "target", function(old)
+        return function(...)
+            if alive and S.NoPain then
+                return 0
+            end
+            return old(...)
+        end
+    end)
+    Wrap.set(conc, "dazzle", function(old)
+        return function(...)
+            if alive and S.NoPain then
+                return
+            end
+            return old(...)
+        end
+    end)
+end
+
+function Mods.apply()
+    if (S.NoShake or S.NoPain or S.NoSuppress) and not Mods.Installed then
+        Mods.install()
+    end
+    local s = weaponSession()
+    local prof = s and s.profile
+    if prof then
+        Mods.scale(prof, S.NoRecoil and math.clamp(S.RecoilLeft / 100, 0, 1) or 1)
+    end
+    -- a gun you put away keeps the numbers until you take it out again, so put every other one back
+    for p in pairs(Mods.Orig) do
+        if p ~= prof then
+            Mods.scale(p, 1)
+        end
+    end
+end
+
+---------------------------------------------------------------- gun handling: reload, fire mode, crouch while shooting
+
+local Gun = { Crouched = false, StopAt = 0 }
+local FIRE_AUTO = 2
+local STANCE = { Standing = 0, Crouched = 1, Prone = 2 }
+do
+    local ok, st = pcall(function()
+        return M.MovePackets.Stance
+    end)
+    if ok and type(st) == "table" and st.Standing then
+        STANCE = st
+    end
+    local ok2, fm = pcall(function()
+        return M.Enums.FireMode.Auto
+    end)
+    if ok2 and typeof(fm) == "number" then
+        FIRE_AUTO = fm
+    end
+end
+
+function Gun.step()
+    local s, wc = weaponSession()
+    if not s or not amAlive() or busy() then
+        return
+    end
+    local st = type(s.state) == "table" and s.state or {}
+    if S.AutoReload and not s.reloading and due("reload", 0.5) then
+        local empty = num(st.magAmmo, 1) <= 0 and not st.chambered
+        local can = false
+        if type(wc.canReload) == "function" then
+            local okR, r = pcall(wc.canReload, s)
+            can = okR and r ~= nil and r ~= false
+        end
+        if empty and can then
+            Act.reload()
+        end
+    end
+    if S.AutoFireMode and not s.reloading and due("firemode", 0.7) then
+        local modes = type(s.profile) == "table" and s.profile.fireModes
+        if type(modes) == "table" and table.find(modes, FIRE_AUTO) and st.fireMode ~= FIRE_AUTO then
+            Act.fireMode()
+        end
+    end
+    if S.CrouchShoot then
+        local mi = svc("MovementInput")
+        if mi and type(mi.setStance) == "function" then
+            if s.triggerHeld then
+                Gun.StopAt = os.clock()
+                if mi.stance == STANCE.Standing and not mi.sprinting then
+                    pcall(mi.setStance, STANCE.Crouched)
+                    Gun.Crouched = mi.stance == STANCE.Crouched
+                end
+            elseif Gun.Crouched and os.clock() - Gun.StopAt > 0.6 then
+                Gun.Crouched = false
+                if mi.stance == STANCE.Crouched then
+                    pcall(mi.setStance, STANCE.Standing)
+                end
+            end
+        end
+    end
+end
+
+---------------------------------------------------------------- auto throw: grenades at groups of enemies, snowballs at anyone
+
+local Throw = { Busy = false }
+
+local function throwSpec(tool)
+    local cfg = M.GrenadeConfig
+    local kind = tool:GetAttribute("Grenade")
+    local spec = cfg and type(cfg.grenades) == "table" and cfg.grenades[kind] or nil
+    local base = cfg and cfg.throw or {}
+    local hands = type(spec) == "table" and spec.hands or (cfg and cfg.hands) or {}
+    return {
+        Kind = kind,
+        Speed = num(type(spec) == "table" and spec.speed, num(base.speed, 56)),
+        Loft = num(type(spec) == "table" and spec.loft, num(base.loft, 0.157)),
+        Contact = type(spec) == "table" and spec.contact == true,
+        Endless = type(spec) == "table" and spec.endless == true,
+        Radius = num(type(spec) == "table" and spec.blastRadius, 17.5),
+        Pull = num(hands.pullTime, 0.95),
+        Release = num(hands.throwTime, 0.34) * num(cfg and cfg.hands and cfg.hands.release, 0.3),
+        Gravity = num(cfg and cfg.gravity, 34.335),
+    }
+end
+
+-- the look that lands a throw on `to`: the low arc for the throw's speed, less the game's own loft
+local function throwLook(from, to, spec)
+    local d = to - from
+    local dx = Vector3.new(d.X, 0, d.Z).Magnitude
+    if dx < 1 then
+        return nil
+    end
+    local v, g, dy = spec.Speed, spec.Gravity, d.Y
+    local disc = v ^ 4 - g * (g * dx * dx + 2 * dy * v * v)
+    if disc < 0 then
+        return nil
+    end
+    local theta = math.atan((v * v - math.sqrt(disc)) / (g * dx))
+    local pitch = theta - spec.Loft
+    local yaw = math.atan2(-d.X, -d.Z)
+    return CFrame.fromEulerAnglesYXZ(pitch, yaw, 0).LookVector
+end
+
+function Throw.tool()
+    return Tools.find(function(t)
+        return t:GetAttribute("Grenade") ~= nil
+    end)
+end
+
+function Throw.target(spec)
+    local r = root()
+    local cam = workspace.CurrentCamera
+    if not (r and cam) then
+        return nil
+    end
+    local from = cam.CFrame.Position
+    local range = spec.Contact and math.max(S.ThrowRange, 120) or S.ThrowRange
+    local list = {}
+    for _, e in ipairs(World.refresh()) do
+        if Aim.valid(e, from) and (e.Root.Position - r.Position).Magnitude <= range then
+            if not S.ThrowVisible or World.seen(e) then
+                list[#list + 1] = e
+            end
+        end
+    end
+    local best, bestN
+    for _, e in ipairs(list) do
+        local n = 0
+        for _, o in ipairs(list) do
+            if (o.Root.Position - e.Root.Position).Magnitude <= spec.Radius * 0.7 then
+                n = n + 1
+            end
+        end
+        if not bestN or n > bestN then
+            best, bestN = e, n
+        end
+    end
+    if not best or (not spec.Contact and bestN < S.ThrowGroup) then
+        return nil
+    end
+    return best
+end
+
+function Throw.step()
+    if Throw.Busy or busy() or not amAlive() or ragdolled() or not due("throw", gap(0.25)) then
+        return
+    end
+    local tool = Throw.tool()
+    local gs = svc("Grenades")
+    if not (tool and gs and type(gs.onAction) == "function") then
+        return
+    end
+    local spec = throwSpec(tool)
+    local e = Throw.target(spec)
+    if not e then
+        return
+    end
+    Throw.Busy, Busy.Throw = true, true
+    task.spawn(function()
+        local ok, err = pcall(function()
+            local wasHeld = tool.Parent == LP.Character
+            if not wasHeld then
+                Tools.equip(tool)
+                local t0 = os.clock()
+                repeat
+                    task.wait()
+                until gs.bound == true or os.clock() - t0 > 1 or not alive
+            end
+            local function lookNow()
+                local cam = workspace.CurrentCamera
+                local from = cam.CFrame.Position
+                local flight = (e.Root.Position - from).Magnitude / spec.Speed
+                local to = e.Root.Position + e.Root.AssemblyLinearVelocity * flight * (spec.Contact and 1 or 0.5)
+                    - Vector3.new(0, spec.Contact and 0.5 or 2.5, 0)
+                return throwLook(from, to, spec)
+            end
+            local look = lookNow()
+            if not look then
+                return
+            end
+            Aim.Throw = look
+            task.wait(blatant() and 0.05 or 0.3)
+            pcall(gs.onAction, "GrenadeThrow", BEGIN, FAKE_INPUT)
+            local t1 = os.clock()
+            while alive and os.clock() - t1 < spec.Pull + 0.08 do
+                Aim.Throw = lookNow() or Aim.Throw
+                task.wait()
+            end
+            Aim.Throw = lookNow() or Aim.Throw
+            pcall(gs.onAction, "GrenadeThrow", END, FAKE_INPUT)
+            local t2 = os.clock()
+            while alive and os.clock() - t2 < spec.Release + 0.2 do
+                Aim.Throw = lookNow() or Aim.Throw
+                task.wait()
+            end
+            Stat.Throws = Stat.Throws + 1
+        end)
+        Aim.Throw = nil
+        if not spec.Endless then
+            task.wait(0.3)
+            Tools.back()
+        end
+        Throw.Busy, Busy.Throw = false, false
+        if not ok then
+            noteOnce("throwerr", "Auto Grenade", tostring(err):sub(1, 90), "Error")
+        end
+    end)
+end
+
+boot("part ready: combat")
+
+---------------------------------------------------------------- your body: getting up, giving up, sprinting (the game's own hold buttons)
+
+local FLAGS = { CanStand = 1, CanGiveUp = 2 }
+local STATES = { Normal = 0, Edge = 4, Terminal = 5, Dead = 8 }
+do
+    local ok, f = pcall(function()
+        return M.DamagePackets.Flags
+    end)
+    if ok and type(f) == "table" and f.CanStand then
+        FLAGS = f
+    end
+    local ok2, st = pcall(function()
+        return M.DamageConfig.states
+    end)
+    if ok2 and type(st) == "table" and st.Normal then
+        STATES = st
+    end
+end
+
+local Body = { Standing = false, GivingUp = false, CanSince = nil, Sprint = false }
+
+local function vitals()
+    local d = svc("Damage")
+    local v = d and d.vitals
+    return type(v) == "table" and v or nil, d
+end
+
+local function hasFlag(d, f)
+    if type(d.has) ~= "function" then
+        return false
+    end
+    local ok, r = pcall(d.has, f)
+    return ok and r == true
+end
+
+function Body.release()
+    local _, d = vitals()
+    if d and type(d.onAction) == "function" then
+        if Body.Standing then
+            pcall(d.onAction, "DamageStand", END, FAKE_INPUT)
+        end
+        if Body.GivingUp then
+            pcall(d.onAction, "DamageGiveUp", END, FAKE_INPUT)
+        end
+    end
+    Body.Standing, Body.GivingUp, Body.CanSince = false, false, nil
+    local mi = svc("MovementInput")
+    if Body.Sprint and mi then
+        mi.sprintHeld = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
+    end
+    Body.Sprint = false
+end
+
+function Body.step()
+    local v, d = vitals()
+    if not (v and d and type(d.onAction) == "function") then
+        return
+    end
+    -- Auto Get Up: holds stand the moment the game lets you (Legit waits like a person would)
+    local canStand = v.state ~= STATES.Normal and hasFlag(d, FLAGS.CanStand)
+    if S.AutoGetUp and canStand then
+        Body.CanSince = Body.CanSince or os.clock()
+        local wait0 = blatant() and 0 or 0.35 + (Body.CanSince % 1) * 0.3
+        if not Body.Standing and os.clock() - Body.CanSince >= gap(wait0) then
+            Body.Standing = true
+            Stat.GetUps = Stat.GetUps + 1
+            pcall(d.onAction, "DamageStand", BEGIN, FAKE_INPUT)
+        end
+    elseif Body.Standing then
+        Body.Standing = false
+        pcall(d.onAction, "DamageStand", END, FAKE_INPUT)
+    end
+    if not canStand then
+        Body.CanSince = nil
+    end
+    -- Auto Give Up: when you're dying, gives up so you respawn sooner
+    local dying = (v.state == STATES.Terminal or v.state == STATES.Edge) and hasFlag(d, FLAGS.CanGiveUp)
+    if S.AutoGiveUp and dying and not canStand then
+        if not Body.GivingUp then
+            Body.GivingUp = true
+            pcall(d.onAction, "DamageGiveUp", BEGIN, FAKE_INPUT)
+        end
+    elseif Body.GivingUp then
+        Body.GivingUp = false
+        pcall(d.onAction, "DamageGiveUp", END, FAKE_INPUT)
+    end
+    -- Auto Sprint: the game's own sprint key, held while you walk and aren't fighting
+    local mi = svc("MovementInput")
+    if mi then
+        local h = hum()
+        local s = weaponSession()
+        local fighting = s ~= nil and (s.aiming == true or s.triggerHeld == true) or Aim.Target ~= nil or busy()
+        local moving = h ~= nil and h.MoveDirection.Magnitude > 0.1
+        if S.AutoSprint and moving and not fighting then
+            Body.Sprint = true
+            mi.sprintHeld = true
+        elseif Body.Sprint then
+            Body.Sprint = false
+            mi.sprintHeld = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
+        end
+    end
+end
+
+---------------------------------------------------------------- medic: the game's own medical items, on you and on teammates
+
+local Medic = { Busy = false, Last = 0 }
+
+local function medicTools()
+    local out = {}
+    for _, t in ipairs(Tools.all()) do
+        local kind = t:GetAttribute("Medical")
+        if typeof(kind) == "string" then
+            out[kind] = out[kind] or t
+        end
+    end
+    return out
+end
+
+-- how badly you bleed, from the game's own body state
+function Medic.own()
+    local v = vitals()
+    if not (v and type(v.zones) == "table") then
+        return 0, false, 5000
+    end
+    local bleed, broken = 0, false
+    for _, z in ipairs(v.zones) do
+        if type(z) == "table" then
+            bleed = math.max(bleed, num(z.bleeding))
+            broken = broken or z.fracture == true
+        end
+    end
+    return bleed, broken, num(v.blood, 5000)
+end
+
+function Medic.needSelf()
+    local bleed, broken, blood = Medic.own()
+    if blatant() then
+        return bleed > 0 or broken or blood < 4500
+    end
+    return bleed >= 2 or (bleed > 0 and blood < 3800) or blood < 3000
+end
+
+local function stillEnemy(range)
+    local r = root()
+    if not r then
+        return false
+    end
+    for _, e in ipairs(World.refresh()) do
+        if World.enemy(e) and (e.Root.Position - r.Position).Magnitude <= range and World.seen(e) then
+            return true
+        end
+    end
+    return false
+end
+
+-- waits for something, up to `limit` seconds
+local function waitFor(test, limit)
+    local t0 = os.clock()
+    while alive and os.clock() - t0 < limit do
+        local ok, yes = pcall(test)
+        if ok and yes then
+            return true
+        end
+        task.wait()
+    end
+    return false
+end
+
+-- the best item for a zone, from the game's scan (each zone lists the seconds each item needs, nil when it can't help)
+local KIND_ORDER = { "tourniquet", "bandage", "medkit" }
+local function pickKind(zones, tools, heavyFirst)
+    local bestZone, bestKind, bestSev
+    for i, z in ipairs(zones) do
+        if type(z) == "table" and num(z.severity) > 0 and type(z.seconds) == "table" then
+            for _, kind in ipairs(KIND_ORDER) do
+                if tools[kind] and z.seconds[kind] then
+                    local sev = num(z.severity) + (heavyFirst and kind == "tourniquet" and 0.5 or 0)
+                    if not bestSev or sev > bestSev then
+                        bestZone, bestKind, bestSev = i, kind, sev
+                    end
+                    break
+                end
+            end
+        end
+    end
+    return bestZone, bestKind
+end
+
+-- presses the medical button and keeps it held until the game says the job is done
+local function treat(md, zone, own, kind)
+    if kind == "medkit" then
+        Mover.Hold = true
+    end
+    md.hovered = (not own) and zone or nil
+    pcall(md.onAction, "MedicApply", BEGIN, FAKE_INPUT)
+    local job = md.job
+    if type(job) ~= "table" then
+        Mover.Hold = false
+        return false
+    end
+    waitFor(function()
+        return md.job == nil or md.job ~= job
+    end, num(job.seconds, 3) + 2.5)
+    Mover.Hold = false
+    Stat.Treated = Stat.Treated + 1
+    return true
+end
+
+function Medic.run(patient)
+    Medic.Busy, Busy.Medic = true, true
+    task.spawn(function()
+        local ok, err = pcall(function()
+            local md = svc("Medic")
+            local tools = medicTools()
+            local first = tools.bandage or tools.tourniquet or tools.medkit
+            if not (md and first) then
+                return
+            end
+            for _ = 1, 4 do
+                if not alive or not amAlive() or ragdolled() then
+                    break
+                end
+                if not md.tool then
+                    Tools.equip(first)
+                    if not waitFor(function()
+                        return md.tool ~= nil
+                    end, 1.5) then
+                        break
+                    end
+                end
+                local scan
+                if patient then
+                    waitFor(function()
+                        return type(md.scanData) == "table" and md.scanData.body == patient
+                    end, 2)
+                    scan = type(md.scanData) == "table" and md.scanData.body == patient and md.scanData or nil
+                else
+                    waitFor(function()
+                        return type(md.selfScan) == "table"
+                    end, 2)
+                    scan = md.selfScan
+                end
+                if not scan then
+                    break
+                end
+                local zone, kind = pickKind(scan.zones or {}, tools, Medic.own() >= 2)
+                if not zone then
+                    break
+                end
+                local want = tools[kind]
+                if md.tool ~= want then
+                    Tools.equip(want)
+                    if not waitFor(function()
+                        return md.tool == want and (patient ~= nil or md.selfZone ~= nil)
+                    end, 1.5) then
+                        break
+                    end
+                end
+                if kind == "medkit" then
+                    task.wait(0.25)
+                end
+                if not treat(md, zone, patient == nil, kind) then
+                    break
+                end
+                task.wait(gap(0.2))
+                tools = medicTools()
+                if not (tools.bandage or tools.tourniquet or tools.medkit) then
+                    break
+                end
+                if patient == nil and not Medic.needSelf() then
+                    break
+                end
+                if patient and not (patient.Parent and (patient:GetAttribute("BodyBleedRate") or 0) > 0
+                    or patient:GetAttribute("BodyDown") == true) then
+                    break
+                end
+            end
+        end)
+        Mover.Hold = false
+        Tools.back()
+        Medic.Last = os.clock()
+        Medic.Busy, Busy.Medic = false, false
+        if not ok then
+            noteOnce("medicerr", "Healing", tostring(err):sub(1, 90), "Error")
+        end
+    end)
+end
+
+-- a wounded body near you that the game would let you treat
+function Medic.patient()
+    local r = root()
+    if not r then
+        return nil
+    end
+    local best, bestD
+    for _, m in ipairs(tagged("RagdollCharacter")) do
+        if m ~= LP.Character and m:IsDescendantOf(workspace) and m:GetAttribute("Corpse") ~= true then
+            local hurt = num(m:GetAttribute("BodyBleedRate")) > 0 or m:GetAttribute("BodyDown") == true
+            local torso = m:FindFirstChild("Torso") or m:FindFirstChild("UpperTorso")
+            local h = m:FindFirstChildOfClass("Humanoid")
+            if hurt and torso and h and h.Health > 0 then
+                local p = World.playerOf(m)
+                if not S.TreatTeamOnly or (p and World.ally(p)) then
+                    local d = (torso.Position - r.Position).Magnitude
+                    if d <= 6 and (not bestD or d < bestD) then
+                        best, bestD = m, d
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+function Medic.step()
+    if Medic.Busy or busy() or not amAlive() or ragdolled() or os.clock() - Medic.Last < gap(1) then
+        return
+    end
+    local tools = medicTools()
+    if not (tools.bandage or tools.tourniquet or tools.medkit) then
+        return
+    end
+    if S.AutoTreatSelf and Medic.needSelf() and (blatant() or not stillEnemy(35)) then
+        Medic.run(nil)
+        return
+    end
+    if S.AutoTreatTeam then
+        local p = Medic.patient()
+        if p and (blatant() or not stillEnemy(35)) then
+            Medic.run(p)
+        end
+    end
+end
+
+---------------------------------------------------------------- armor: puts on armor you carry (the game's own hold)
+
+local ArmorJob = { Busy = false, Last = 0 }
+
+function ArmorJob.tool()
+    return Tools.find(function(t)
+        local id = t:GetAttribute("Armor")
+        if typeof(id) ~= "string" then
+            return false
+        end
+        local A = M.Armor
+        if A and type(A.itemOf) == "function" then
+            return A.itemOf(id) ~= nil
+        end
+        return true
+    end)
+end
+
+function ArmorJob.step()
+    if not S.AutoArmor or ArmorJob.Busy or busy() or not amAlive() or ragdolled() or os.clock() - ArmorJob.Last < gap(2) then
+        return
+    end
+    local tool = ArmorJob.tool()
+    local ar = svc("Armor")
+    if not (tool and ar and type(ar.onAction) == "function") then
+        return
+    end
+    if not blatant() and stillEnemy(60) then
+        return
+    end
+    ArmorJob.Busy, Busy.Armor = true, true
+    task.spawn(function()
+        local ok, err = pcall(function()
+            Tools.equip(tool)
+            if not waitFor(function()
+                return ar.tool == tool
+            end, 1.5) then
+                return
+            end
+            pcall(ar.onAction, "ArmorDon", BEGIN, FAKE_INPUT)
+            local job = ar.job
+            if type(job) == "table" then
+                waitFor(function()
+                    return ar.job == nil or ar.job ~= job
+                end, num(job.seconds, 3) + 2.5)
+            end
+        end)
+        Tools.back()
+        ArmorJob.Last = os.clock()
+        ArmorJob.Busy, Busy.Armor = false, false
+        if not ok then
+            noteOnce("armorerr", "Wear Armor", tostring(err):sub(1, 90), "Error")
+        end
+    end)
+end
+
+---------------------------------------------------------------- pickups: weapon spawners, ammo supplies and armor givers
+
+local Pickup = { Walking = false }
+local PICK_GAP = { weapon = 10, ammo = 6, armor = 8 }
+
+local function wantKind(kind)
+    return (kind == "weapon" and S.AutoWeapons) or (kind == "ammo" and S.AutoAmmo) or (kind == "armor" and S.AutoArmorPickup)
+end
+
+function Pickup.step()
+    if not amAlive() or busy() or ragdolled() then
+        if Pickup.Walking then
+            Pickup.Walking = false
+            Mover.clear()
+        end
+        return
+    end
+    -- prompts already on your screen: press them
+    for p in pairs(Prompts.Shown) do
+        local kind = p.Parent and Prompts.kind(p)
+        if kind and wantKind(kind) and (not Prompts.Used[p] or os.clock() - Prompts.Used[p] >= PICK_GAP[kind]) then
+            Prompts.Used[p] = nil
+            if Prompts.use(p) then
+                Stat.Pickups = Stat.Pickups + 1
+                if Pickup.Walking then
+                    Pickup.Walking = false
+                    Mover.clear()
+                end
+                return
+            end
+        end
+    end
+    -- Walk To Pickups: the nearest one in range, when nobody is shooting at you
+    if not S.WalkPickups then
+        if Pickup.Walking then
+            Pickup.Walking = false
+            Mover.clear()
+        end
+        return
+    end
+    local r = root()
+    if not r or stillEnemy(45) then
+        if Pickup.Walking then
+            Pickup.Walking = false
+            Mover.clear()
+        end
+        return
+    end
+    local best, bestD
+    for _, sp in ipairs(Prompts.spots()) do
+        local p = sp.Prompt
+        if wantKind(sp.Kind) and sp.Pos and p and p.Enabled
+            and (not Prompts.Used[p] or os.clock() - Prompts.Used[p] >= PICK_GAP[sp.Kind]) then
+            local d = (sp.Pos - r.Position).Magnitude
+            if d <= S.PickupRange and (not bestD or d < bestD) then
+                best, bestD = sp, d
+            end
+        end
+    end
+    if best then
+        Pickup.Walking = true
+        Mover.go(best.Pos, 3, "Going to a pickup")
+    elseif Pickup.Walking then
+        Pickup.Walking = false
+        Mover.clear()
+    end
+end
+
+boot("part ready: body")
+
+---------------------------------------------------------------- rewards: cases, the shop, cosmetics, gifts and the group reward (the game's own buttons)
+
+local Rew = { Lists = { Skins = {}, Charms = {}, Dances = {}, Weapons = {}, Primary = {}, Secondary = {} } }
+local CASE_KIND = { Skin = "skin", Charm = "charm", Dance = "dance" }
+
+local function caseList()
+    local cs = M.CaseState
+    local st = cs and storeGet(cs.cases)
+    return type(st) == "table" and type(st.cases) == "table" and st or nil
+end
+
+local function caseBusy(cs)
+    local c = svc("Cases")
+    if not c then
+        return true
+    end
+    if type(c.busy) == "function" then
+        local ok, b = pcall(c.busy)
+        if ok and b then
+            return true
+        end
+    end
+    return cs.pending ~= nil and cs.pending ~= ""
+end
+
+local function priceOf(kind)
+    for _, c in ipairs(M.CaseConfig and M.CaseConfig.cases or {}) do
+        if c.kind == kind then
+            return num(c.price, 2000)
+        end
+    end
+    return kind == "dance" and 15000 or 2000
+end
+
+function Rew.cases()
+    local c = svc("Cases")
+    local cs = caseList()
+    if not (c and cs and type(c.onAction) == "function") or caseBusy(cs) or not due("case", gap(1.2)) then
+        return
+    end
+    local prof = profile()
+    local money = prof and num(prof.money) or 0
+    for _, name in ipairs(S.CaseTypes) do
+        local kind = CASE_KIND[name]
+        for _, entry in ipairs(cs.cases) do
+            if entry.kind == kind then
+                local left = num(entry.total) - num(entry.collected)
+                if S.AutoOpenCases and num(entry.held) > 0 and left > 0 then
+                    pcall(c.onAction, "open", kind)
+                    Stat.Opened = Stat.Opened + 1
+                    return
+                end
+                if S.AutoBuyCases and left > 0 and money - priceOf(kind) >= S.KeepMoney then
+                    pcall(c.onAction, "buy", kind)
+                    Stat.Opened = Stat.Opened + 1
+                    return
+                end
+            end
+        end
+    end
+end
+
+-- Skip Case Animation: jumps the reel to the end and closes it
+function Rew.skipCase()
+    local cs = caseList()
+    local c = svc("Cases")
+    local op = cs and cs.opening
+    if not (c and type(op) == "table") then
+        return
+    end
+    if op.phase ~= "won" and due("caseskip", 0.5) then
+        pcall(c.onAction, "skip")
+    elseif op.phase == "won" and due("caseclose", 1.5) then
+        pcall(c.onAction, "close")
+    end
+end
+
+-- the weapons you can buy with money: not part of a Robux pack, not a reward, not retired
+function Rew.catalog()
+    local shop = svc("Shop")
+    return shop and type(shop.catalog) == "table" and shop.catalog or {}
+end
+
+function Rew.owned(prof)
+    local set = {}
+    for _, id in ipairs(prof and prof.owned or {}) do
+        set[id] = true
+    end
+    return set
+end
+
+function Rew.buy()
+    local shop = svc("Shop")
+    local prof = profile()
+    if not (shop and prof and type(shop.onAction) == "function") or not due("buy", gap(1.5)) then
+        return
+    end
+    local owned = Rew.owned(prof)
+    local list = {}
+    for _, w in ipairs(Rew.catalog()) do
+        if type(w) == "table" and w.id and not owned[w.id] and (w.pack or "") == "" and (w.reward or "") == ""
+            and not w.retired and num(w.price) > 0 then
+            list[#list + 1] = w
+        end
+    end
+    table.sort(list, function(a, b)
+        if S.BuyOrder == "Most Expensive" then
+            return a.price > b.price
+        end
+        return a.price < b.price
+    end)
+    local w = list[1]
+    if w and num(prof.money) - w.price >= S.KeepMoney then
+        pcall(shop.onAction, "buy", w.id)
+        Stat.Bought = Stat.Bought + 1
+    end
+end
+
+local function idOf(listName, label)
+    for _, x in ipairs(Rew.Lists[listName]) do
+        if x.Label == label then
+            return x
+        end
+    end
+    return nil
+end
+
+function Rew.loadout()
+    local shop = svc("Shop")
+    local prof = profile()
+    if not (shop and prof) or not due("loadout", gap(2)) then
+        return
+    end
+    for _, slot in ipairs({ "Primary", "Secondary" }) do
+        local x = idOf(slot, S[slot])
+        local field = slot:lower()
+        if x and prof[field] ~= x.Id then
+            pcall(shop.onAction, "equip", x.Id)
+            return
+        end
+    end
+end
+
+-- the dropdown lists: your weapons, and the skins, charms and dances you've unlocked
+function Rew.refreshLists()
+    local prof = profile()
+    local L = { Skins = {}, Charms = {}, Dances = {}, Weapons = {}, Primary = {}, Secondary = {} }
+    if not prof then
+        return L
+    end
+    local owned = Rew.owned(prof)
+    local names = {}
+    for _, w in ipairs(Rew.catalog()) do
+        if type(w) == "table" and w.id then
+            names[w.id] = w.name or w.id
+            if owned[w.id] then
+                local x = { Id = w.id, Label = w.name or w.id }
+                L.Weapons[#L.Weapons + 1] = x
+                if w.slot == "primary" then
+                    L.Primary[#L.Primary + 1] = x
+                elseif w.slot == "secondary" then
+                    L.Secondary[#L.Secondary + 1] = x
+                end
+            end
+        end
+    end
+    local SK = M.Skins
+    for _, key0 in ipairs(prof.unlockedSkins or {}) do
+        local wid, sid = tostring(key0):match("^(.+)/([^/]+)$")
+        if wid and owned[wid] then
+            local sname = sid
+            if SK and type(SK.of) == "function" then
+                for _, s in ipairs(SK.of(wid) or {}) do
+                    if s.id == sid then
+                        sname = s.name or sid
+                    end
+                end
+            end
+            L.Skins[#L.Skins + 1] = { Id = sid, Weapon = wid, Label = (names[wid] or wid) .. ": " .. tostring(sname) }
+        end
+    end
+    local CH = M.Charms
+    for _, cid in ipairs(prof.unlockedCharms or {}) do
+        local c = CH and type(CH.find) == "function" and CH.find(cid)
+        L.Charms[#L.Charms + 1] = { Id = cid, Label = c and c.name or tostring(cid) }
+    end
+    local dnames = {}
+    for _, d in ipairs(M.ShopConfig and M.ShopConfig.dances or {}) do
+        dnames[d.id] = d.name
+    end
+    for _, did in ipairs(prof.dances or {}) do
+        L.Dances[#L.Dances + 1] = { Id = did, Label = dnames[did] or tostring(did) }
+    end
+    for _, list in pairs(L) do
+        table.sort(list, function(a, b)
+            return a.Label < b.Label
+        end)
+    end
+    Rew.Lists = L
+    return L
+end
+
+function Rew.labels(listName)
+    local out = { "None" }
+    for _, x in ipairs(Rew.Lists[listName] or {}) do
+        out[#out + 1] = x.Label
+    end
+    return out
+end
+
+function Rew.equipSkin()
+    local shop = svc("Shop")
+    local x = idOf("Skins", S.SkinPick)
+    if shop and x then
+        pcall(shop.onAction, "equipSkin", x.Weapon, x.Id)
+        return true
+    end
+    return false
+end
+
+function Rew.equipCharm()
+    local shop = svc("Shop")
+    local x = idOf("Charms", S.CharmPick)
+    local w = idOf("Weapons", S.CharmWeapon)
+    if shop and x and w then
+        pcall(shop.onAction, "equipCharm", w.Id, x.Id)
+        return true
+    end
+    return false
+end
+
+function Rew.equipDance()
+    local shop = svc("Shop")
+    local x = idOf("Dances", S.DancePick)
+    if shop and x then
+        pcall(shop.onAction, "equipDance", x.Id)
+        return true
+    end
+    return false
+end
+
+-- one random unlocked skin on every weapon you own
+function Rew.randomSkins()
+    local shop = svc("Shop")
+    if not shop then
+        return 0
+    end
+    local by = {}
+    for _, x in ipairs(Rew.Lists.Skins) do
+        by[x.Weapon] = by[x.Weapon] or {}
+        table.insert(by[x.Weapon], x.Id)
+    end
+    local n = 0
+    for wid, list in pairs(by) do
+        task.delay(n * 0.2, function()
+            pcall(shop.onAction, "equipSkin", wid, list[math.random(1, #list)])
+        end)
+        n = n + 1
+    end
+    return n
+end
+
+function Rew.gifts()
+    local g = svc("Gifts")
+    local prof = profile()
+    if not (g and prof and type(g.claim) == "function") or not due("gift", gap(1.5)) then
+        return
+    end
+    local gift = (prof.gifts or {})[1]
+    if type(gift) == "table" and gift.id then
+        task.spawn(pcall, g.claim, gift.id)
+        Stat.Gifts = Stat.Gifts + 1
+    end
+end
+
+function Rew.group(force)
+    local q = svc("Quests")
+    local prof = profile()
+    if not (q and prof and type(q.checkGroup) == "function") or prof.groupQuest == true then
+        return false
+    end
+    if force or due("group", 60) then
+        task.spawn(pcall, q.checkGroup)
+        return true
+    end
+    return false
+end
+
+function Rew.step()
+    if S.AutoOpenCases or S.AutoBuyCases then
+        Rew.cases()
+    end
+    if S.SkipCaseAnim then
+        Rew.skipCase()
+    end
+    if S.AutoBuyWeapons then
+        Rew.buy()
+    end
+    if S.AutoLoadout then
+        Rew.loadout()
+    end
+    if S.AutoGifts then
+        Rew.gifts()
+    end
+    if S.AutoGroup then
+        Rew.group(false)
+    end
+end
+
+---------------------------------------------------------------- the round: votes, the podium, kick votes and the kill feed
+
+local Round = { Voted = nil, Ballot = nil, KickSeen = nil, Log = {} }
+local MODE_ID = { ["Free For All"] = "ffa", ["Team Deathmatch"] = "tdm", ["Gun Game"] = "gungame", ["Snowball Fight"] = "snowfight" }
+
+function Round.state()
+    local st = storeGet(M.RoundStore)
+    return type(st) == "table" and st or {}
+end
+
+function Round.mapNames()
+    local out = { "Any" }
+    local seen = {}
+    for _, m in ipairs(M.RoundConfig and M.RoundConfig.maps or {}) do
+        if type(m) == "table" and m.name and not seen[m.name] then
+            seen[m.name] = true
+            out[#out + 1] = m.name
+        end
+    end
+    if #out == 1 then
+        for _, n in ipairs({ "Kill House", "Backrooms v2", "Shooter", "Crossroads", "Warehouse", "Shipment", "Trenches",
+            "Big Trenches", "Trenches 2", "Lightwind", "Ghost Light", "Depot", "Frozen Store", "Decay" }) do
+            out[#out + 1] = n
+        end
+    end
+    return out
+end
+
+local function mapName(id)
+    for _, m in ipairs(M.RoundConfig and M.RoundConfig.maps or {}) do
+        if m.id == id then
+            return m.name
+        end
+    end
+    return tostring(id)
+end
+
+function Round.vote()
+    local rs = svc("Rounds")
+    local st = Round.state()
+    if not (rs and type(rs.onAction) == "function") or st.phase ~= "voting" or type(st.options) ~= "table" then
+        Round.Voted = nil
+        return
+    end
+    local ballot = {}
+    for _, o in ipairs(st.options) do
+        ballot[#ballot + 1] = tostring(o.map) .. "/" .. tostring(o.mode)
+    end
+    local key0 = table.concat(ballot, "|")
+    if Round.Voted == key0 then
+        return
+    end
+    local wantMode = MODE_ID[S.VoteMode]
+    local best, bestScore
+    for i, o in ipairs(st.options) do
+        local score = 0
+        if wantMode and o.mode == wantMode then
+            score = score + 2
+        end
+        if S.VoteMap ~= "Any" and mapName(o.map) == S.VoteMap then
+            score = score + 1
+        end
+        if not bestScore or score > bestScore then
+            best, bestScore = i, score
+        end
+    end
+    if best and bestScore > 0 then
+        pcall(rs.onAction, "vote", best)
+        Round.Voted = key0
+        note("Map Vote", "Voted for " .. mapName(st.options[best].map) .. ".", "Info", 3)
+    elseif best then
+        Round.Voted = key0
+    end
+end
+
+function Round.showcase()
+    local sh = svc("Showcase")
+    local show = sh and sh.show
+    if type(show) == "table" and show.cued and not show.skipped and type(sh.skip) == "function" then
+        pcall(sh.skip)
+    end
+end
+
+function Round.kick()
+    local st = storeGet(M.VoteKickStore)
+    if type(st) ~= "table" or st.active ~= true then
+        Round.KickSeen = nil
+        return
+    end
+    local key0 = tostring(st.target) .. "/" .. tostring(st.endsAt)
+    if S.KickAlerts and Round.KickSeen ~= key0 then
+        Round.KickSeen = key0
+        local who = S.Streamer and "Someone" or tostring(st.starterName)
+        local on = st.target == LP.UserId and "you" or (S.Streamer and "a player" or tostring(st.targetName))
+        note("Kick Vote", who .. " started a kick vote on " .. on .. ".", "Warning", 6)
+    end
+    if S.KickGuard and st.target == LP.UserId then
+        local vk = svc("VoteKick")
+        if vk and type(vk.canVote) == "function" and type(vk.cast) == "function" then
+            local ok, can = pcall(vk.canVote)
+            if ok and can then
+                pcall(vk.cast, false)
+                note("Block My Kick", "Voted no on your own kick.", "Info", 4)
+            end
+        end
+    end
+end
+
+function Round.switchTeam()
+    local rs = svc("Rounds")
+    if rs and type(rs.onAction) == "function" then
+        pcall(rs.onAction, "switchTeam")
+        return true
+    end
+    return false
+end
+
+function Round.step()
+    if S.AutoVote then
+        Round.vote()
+    end
+    if S.SkipShowcase then
+        Round.showcase()
+    end
+    if S.KickGuard or S.KickAlerts then
+        Round.kick()
+    end
+end
+
+-- the kill feed and hit confirmations, from the game's own packets
+function Round.log(text)
+    table.insert(Round.Log, 1, os.date("%H:%M:%S") .. "  " .. text)
+    while #Round.Log > 8 do
+        table.remove(Round.Log)
+    end
+end
+
+function Round.listen()
+    local kp, wp = M.KillPackets, M.WeaponPackets
+    local function on(packet, fn)
+        if type(packet) == "table" and type(packet.on) == "function" then
+            local ok, c = pcall(packet.on, packet, function(...)
+                if alive then
+                    pcall(fn, ...)
+                end
+            end)
+            if ok and c then
+                track(c)
+            end
+        end
+    end
+    on(kp and kp.show, function(name)
+        Stat.Kills = Stat.Kills + 1
+        local who = (name == nil or name == "") and "a bot" or (S.Streamer and "a player" or tostring(name))
+        Round.log("You killed " .. who)
+        if S.KillLog then
+            note("Kill", "You killed " .. who .. ".", "Success", 3)
+        end
+    end)
+    on(kp and kp.killedBy, function(name, dist)
+        Stat.Deaths = Stat.Deaths + 1
+        local who = S.Streamer and "a player" or tostring(name)
+        Round.log("Killed by " .. who .. " (" .. tostring(math.floor(num(dist))) .. "m)")
+        if S.KillLog then
+            note("Death", "Killed by " .. who .. " from " .. tostring(math.floor(num(dist))) .. "m.", "Warning", 4)
+        end
+    end)
+    on(wp and wp.syncHit, function(_, killed)
+        Stat.Hits = Stat.Hits + 1
+        if S.HitLog then
+            Round.log(killed and "Hit confirmed (kill)" or "Hit confirmed")
+            note("Hit", killed and "Confirmed, and it killed." or "Confirmed by the server.", "Info", 1.5)
+        end
+    end)
+end
+
+boot("part ready: rewards")
+
+---------------------------------------------------------------- the world: light, fog, field of view, rain, grass, free camera, gate buttons
+
+local View = { Light = nil, Fov = nil, Grass = nil, Rain = false, Free = false }
+
+local LIGHT_KEYS = { "Brightness", "ClockTime", "FogEnd", "FogStart", "GlobalShadows", "Ambient", "OutdoorAmbient" }
+local BRIGHT = { Brightness = 2, ClockTime = 14, GlobalShadows = false, Ambient = Color3.fromRGB(170, 170, 170),
+    OutdoorAmbient = Color3.fromRGB(170, 170, 170) }
+local FOG = { FogEnd = 1e6, FogStart = 1e6 }
+
+local function setLight(k, v)
+    if Lighting[k] ~= v then
+        pcall(function()
+            Lighting[k] = v
+        end)
+    end
+end
+
+-- each switch puts its own values back on its own, so Fullbright and No Fog can be turned off one at a time
+function View.light()
+    local want = S.Fullbright or S.NoFog
+    if want and not View.Light then
+        View.Light = {}
+        for _, k in ipairs(LIGHT_KEYS) do
+            View.Light[k] = Lighting[k]
+        end
+        View.Atmos = {}
+        for _, a in ipairs(Lighting:GetChildren()) do
+            if a:IsA("Atmosphere") then
+                View.Atmos[a] = a.Density
+            end
+        end
+    end
+    local saved = View.Light
+    if not saved then
+        return
+    end
+    for k, v in pairs(BRIGHT) do
+        setLight(k, S.Fullbright and v or saved[k])
+    end
+    for k, v in pairs(FOG) do
+        setLight(k, S.NoFog and v or saved[k])
+    end
+    for a, d in pairs(View.Atmos or {}) do
+        if a.Parent then
+            pcall(function()
+                a.Density = S.NoFog and 0 or d
+            end)
+        end
+    end
+    if not want then
+        View.Light, View.Atmos = nil, nil
+    end
+end
+
+-- Camera FOV: the game's own field of view setting on your player, so aiming still zooms in proportion
+function View.fov()
+    if S.FOVChange then
+        if View.Fov == nil then
+            View.Fov = LP:GetAttribute("FieldOfView") or false
+        end
+        if LP:GetAttribute("FieldOfView") ~= S.FOVValue then
+            LP:SetAttribute("FieldOfView", S.FOVValue)
+        end
+    elseif View.Fov ~= nil then
+        LP:SetAttribute("FieldOfView", View.Fov ~= false and View.Fov or nil)
+        View.Fov = nil
+    end
+end
+
+-- Remove Rain: the game's own weather off switch; it comes back when you turn this off
+function View.rain()
+    local w = svc("Weather")
+    if not w then
+        return
+    end
+    if S.NoRain then
+        if w.field ~= nil and type(w.clear) == "function" then
+            pcall(w.clear)
+            View.Rain = true
+        end
+    elseif View.Rain then
+        View.Rain = false
+        local map = workspace:FindFirstChild("ActiveMap")
+        if map and type(w.switch) == "function" then
+            pcall(w.switch, map)
+        end
+    end
+end
+
+-- No Grass: the game's own grass setting, changed only in your game (it isn't saved)
+function View.grass()
+    local st = svc("Settings")
+    if not (st and type(st.assign) == "function") then
+        return
+    end
+    if S.NoGrass then
+        if View.Grass == nil then
+            local ss = M.SettingsState
+            local vals = ss and storeGet(ss.values)
+            local cur = nil
+            if type(vals) == "table" then
+                cur = vals.grass
+            end
+            View.Grass = cur ~= false
+        end
+        pcall(st.assign, "grass", false)
+    elseif View.Grass ~= nil then
+        pcall(st.assign, "grass", View.Grass)
+        View.Grass = nil
+    end
+end
+
+-- Freecam: the game's own free camera (the one its admins use)
+function View.free()
+    local f = svc("Freecam")
+    if not (f and type(f.active) == "function") then
+        return
+    end
+    local ok, on = pcall(f.active)
+    on = ok and on
+    if S.FreeCam and not on then
+        local menu = svc("Menu")
+        if not (menu and menu.isOpen) and due("freecam", 1) then
+            pcall(f.begin)
+            View.Free = true
+        end
+    elseif not S.FreeCam and on and View.Free then
+        pcall(f.stop)
+        View.Free = false
+    end
+end
+
+-- Auto Gate Buttons: presses the gate button you're next to, the way the use key does
+function View.gates()
+    local d = svc("Doors")
+    if d and d.gate ~= nil and type(d.onAction) == "function" and due("gate", gap(1.5)) then
+        pcall(d.onAction, "DoorUse", BEGIN, FAKE_INPUT)
+        pcall(d.onAction, "DoorUse", END, FAKE_INPUT)
+    end
+end
+
+function View.step()
+    View.light()
+    View.fov()
+    View.rain()
+    View.grass()
+    View.free()
+    if S.AutoGates then
+        View.gates()
+    end
+end
+
+---------------------------------------------------------------- aimed at warning: players whose head points at you
+
+local Warn = { List = {}, Told = {} }
+
+-- enemies whose head (and so their gun) points at you, closest first
+function Warn.step()
+    local myHead = LP.Character and World.head(LP.Character)
+    table.clear(Warn.List)
+    if not ((S.AimWarn or S.AutoDodge) and myHead and amAlive()) then
+        return
+    end
+    local found = {}
+    for _, e in ipairs(World.refresh()) do
+        if World.enemy(e) and not World.downed(e) and e.Head:IsA("BasePart") then
+            local to = myHead.Position - e.Head.Position
+            local dist = to.Magnitude
+            if dist < 600 and dist > 1 then
+                local ang = math.deg(math.acos(math.clamp(e.Head.CFrame.LookVector:Dot(to.Unit), -1, 1)))
+                if ang < math.min(S.DodgeAngle + 60 / dist, 15) and Ray.cast(e.Head.Position, myHead.Position, { e.Model }) == nil then
+                    found[#found + 1] = { e = e, d = dist }
+                end
+            end
+        end
+    end
+    table.sort(found, function(a, b)
+        return a.d < b.d
+    end)
+    for _, f in ipairs(found) do
+        local e = f.e
+        Warn.List[#Warn.List + 1] = e
+        if S.AimWarn then
+            local id = e.Who and e.Who.UserId or e.Model
+            if not Warn.Told[id] or os.clock() - Warn.Told[id] > 6 then
+                Warn.Told[id] = os.clock()
+                note("Aim Warning", e.Name .. " is aiming at you (" .. math.floor(f.d) .. "m).", "Warning", 2)
+            end
+        end
+    end
+end
+
+---------------------------------------------------------------- auto dodge: strafes left and right while someone aims at you
+
+local Dodge = { Dir = nil, Side = 1, FlipAt = 0, Until = 0, Count = 0 }
+
+function Dodge.stop()
+    Dodge.Dir = nil
+end
+
+function Dodge.step()
+    if not S.AutoDodge or not amAlive() or busy() or ragdolled() or S.FreeCam then
+        Dodge.Dir = nil
+        return
+    end
+    local r = root()
+    local e = Warn.List[1]
+    local now = os.clock()
+    if e and r then
+        if not Dodge.Dir then
+            Dodge.Count = Dodge.Count + 1
+        end
+        Dodge.Until = now + (blatant() and 0.6 or 0.4)
+        local away = flat(r.Position - e.Root.Position)
+        if away.Magnitude < 0.5 then
+            away = flat(r.CFrame.LookVector)
+        end
+        if now >= Dodge.FlipAt then
+            Dodge.Side = -Dodge.Side
+            Dodge.FlipAt = now + (blatant() and 0.22 + math.random() * 0.1 or 0.4 + math.random() * 0.3)
+        end
+        local side = Vector3.new(-away.Z, 0, away.X) * Dodge.Side
+        -- a wall on that side: go the other way
+        if not Ray.clear(r.Position, r.Position + side * 4) then
+            Dodge.Side = -Dodge.Side
+            side = -side
+            Dodge.FlipAt = now + 0.3
+        end
+        Dodge.Dir = side
+    elseif now > Dodge.Until then
+        Dodge.Dir = nil
+    end
+end
+
+boot("part ready: view")
+---------------------------------------------------------------- 2D drawing: the Drawing library when your executor has it, plain screen frames otherwise
+
+local Draw = { Pool = {}, Used = {}, Gui = nil }
+
+function Draw.gui()
+    if not (Draw.Gui and Draw.Gui.Parent) then
+        local sg = Instance.new("ScreenGui")
+        sg.Name = "SARHUB_HC_Draw"
+        sg.IgnoreGuiInset = true
+        sg.ResetOnSpawn = false
+        sg.DisplayOrder = 5
+        sg.Parent = hiddenParent()
+        Draw.Gui = sg
+    end
+    return Draw.Gui
+end
+
+-- one object per key, reused every frame; anything not used this frame is hidden
+function Draw.get(key, kind)
+    local o = Draw.Pool[key]
+    if o and o.kind ~= kind then
+        Draw.free(key)
+        o = nil
+    end
+    if not o then
+        o = { kind = kind }
+        if Env.drawing then
+            local dk = kind == "Box" and "Square" or kind == "Dot" and "Circle" or kind == "Tri" and "Triangle" or kind
+            local ok, d = pcall(Drawing.new, dk)
+            if ok then
+                o.d = d
+                pcall(function()
+                    d.Visible = false
+                    if kind == "Text" then
+                        d.Center = true
+                        d.Outline = true
+                        d.Font = 2
+                    elseif kind == "Dot" or kind == "Circle" then
+                        d.NumSides = 24
+                    end
+                end)
+            end
+        end
+        if not o.d then
+            local f
+            if kind == "Text" then
+                f = Instance.new("TextLabel")
+                f.BackgroundTransparency = 1
+                f.Font = Enum.Font.GothamBold
+                f.TextStrokeTransparency = 0.4
+                f.AnchorPoint = Vector2.new(0.5, 0)
+                f.Size = UDim2.fromOffset(300, 16)
+            else
+                f = Instance.new("Frame")
+                f.BorderSizePixel = 0
+                f.AnchorPoint = Vector2.new(0.5, 0.5)
+                if kind == "Box" or kind == "Circle" then
+                    f.BackgroundTransparency = 1
+                    o.stroke = Instance.new("UIStroke")
+                    o.stroke.Parent = f
+                end
+                if kind == "Dot" or kind == "Circle" then
+                    local c = Instance.new("UICorner")
+                    c.CornerRadius = UDim.new(1, 0)
+                    c.Parent = f
+                end
+            end
+            f.Visible = false
+            f.Parent = Draw.gui()
+            o.f = f
+        end
+        Draw.Pool[key] = o
+    end
+    Draw.Used[key] = true
+    return o
+end
+
+function Draw.free(key)
+    local o = Draw.Pool[key]
+    if o then
+        pcall(function()
+            if o.d then
+                o.d:Remove()
+            elseif o.f then
+                o.f:Destroy()
+            end
+        end)
+        Draw.Pool[key] = nil
+    end
+end
+
+function Draw.line(key, a, b, color, thick)
+    local o = Draw.get(key, "Line")
+    if o.d then
+        o.d.From, o.d.To, o.d.Color, o.d.Thickness, o.d.Visible = a, b, color, thick or 1, true
+        return
+    end
+    local d = b - a
+    local len = d.Magnitude
+    o.f.Position = UDim2.fromOffset((a.X + b.X) / 2, (a.Y + b.Y) / 2)
+    o.f.Size = UDim2.fromOffset(len, thick or 1)
+    o.f.Rotation = math.deg(math.atan2(d.Y, d.X))
+    o.f.BackgroundColor3 = color
+    o.f.Visible = true
+end
+
+function Draw.rect(key, pos, size, color, filled, thick)
+    local o = Draw.get(key, "Box")
+    if o.d then
+        o.d.Position, o.d.Size, o.d.Color, o.d.Filled, o.d.Thickness, o.d.Visible = pos, size, color, filled == true, thick or 1, true
+        return
+    end
+    o.f.Position = UDim2.fromOffset(pos.X + size.X / 2, pos.Y + size.Y / 2)
+    o.f.Size = UDim2.fromOffset(size.X, size.Y)
+    o.f.BackgroundTransparency = filled and 0 or 1
+    o.f.BackgroundColor3 = color
+    o.stroke.Enabled = not filled
+    o.stroke.Color = color
+    o.stroke.Thickness = thick or 1
+    o.f.Visible = true
+end
+
+function Draw.circle(key, center, radius, color, filled, thick, alpha, sides)
+    local o = Draw.get(key, filled and "Dot" or "Circle")
+    if o.d then
+        o.d.Position, o.d.Radius, o.d.Color, o.d.Filled, o.d.Thickness = center, radius, color, filled == true, thick or 1
+        pcall(function()
+            o.d.Transparency = alpha or 1
+            o.d.NumSides = sides or 24
+        end)
+        o.d.Visible = true
+        return
+    end
+    o.f.Position = UDim2.fromOffset(center.X, center.Y)
+    o.f.Size = UDim2.fromOffset(radius * 2, radius * 2)
+    o.f.BackgroundColor3 = color
+    o.f.BackgroundTransparency = filled and (1 - (alpha or 1)) or 1
+    if o.stroke then
+        o.stroke.Color = color
+        o.stroke.Thickness = thick or 1
+        o.stroke.Transparency = 1 - (alpha or 1)
+    end
+    o.f.Visible = true
+end
+
+function Draw.text(key, pos, text, color, size)
+    local o = Draw.get(key, "Text")
+    if o.d then
+        o.d.Position, o.d.Text, o.d.Color, o.d.Size, o.d.Visible = pos, text, color, size or 13, true
+        return
+    end
+    o.f.Position = UDim2.fromOffset(pos.X, pos.Y)
+    o.f.Text = text
+    o.f.TextColor3 = color
+    o.f.TextSize = size or 13
+    o.f.Visible = true
+end
+
+function Draw.tri(key, a, b, c, color)
+    local o = Draw.get(key, "Tri")
+    if o.d then
+        o.d.PointA, o.d.PointB, o.d.PointC, o.d.Color, o.d.Filled, o.d.Visible = a, b, c, color, true, true
+        return
+    end
+    -- without Drawing: a small arrow made of a dot at the tip
+    o.f.Position = UDim2.fromOffset(a.X, a.Y)
+    o.f.Size = UDim2.fromOffset(8, 8)
+    o.f.BackgroundColor3 = color
+    o.f.Visible = true
+end
+
+function Draw.begin()
+    Draw.Used = {}
+end
+
+function Draw.finish()
+    for key, o in pairs(Draw.Pool) do
+        if not Draw.Used[key] then
+            if o.d then
+                if o.d.Visible then
+                    o.d.Visible = false
+                end
+            elseif o.f and o.f.Visible then
+                o.f.Visible = false
+            end
+        end
+    end
+end
+
+function Draw.unload()
+    for key in pairs(Draw.Pool) do
+        Draw.free(key)
+    end
+    if Draw.Gui then
+        Draw.Gui:Destroy()
+        Draw.Gui = nil
+    end
+end
+
+---------------------------------------------------------------- player ESP: boxes, bars, tracers, skeleton, head dot, look lines, arrows, text
+
+local Paint = { Seen = {}, SeenAt = 0 }
+
+local R6_BONES = { { "Head", "Torso" }, { "Torso", "Left Arm" }, { "Torso", "Right Arm" }, { "Torso", "Left Leg" }, { "Torso", "Right Leg" } }
+
+local STATE_TEXT = { Stagger = "Staggered", PainKnockout = "Knocked Out", Crawling = "Crawling", Edge = "Dying",
+    Terminal = "Dying", Stabilized = "Stable", Recovering = "Getting Up" }
+
+function Paint.color(e, visible)
+    if S.VisibleColors then
+        return visible and COLORS.Visible or COLORS.Hidden
+    end
+    if e.Npc then
+        return COLORS.NPC
+    end
+    if World.downed(e) then
+        return COLORS.Downed
+    end
+    if S.TeamColors then
+        if World.ally(e.Who) then
+            return COLORS.Team
+        end
+        local t = e.Who.Team
+        if t and not e.Who.Neutral and not LP.Neutral and LP.Team then
+            return t.TeamColor and t.TeamColor.Color or COLORS.Enemy
+        end
+    end
+    return COLORS.Enemy
+end
+
+function Paint.wanted(e)
+    if e.Npc then
+        return S.NPCESP or S.ESP and S.TargetNPCs
+    end
+    if S.EnemiesOnly and not World.enemy(e) then
+        return false
+    end
+    return S.ESP
+end
+
+function Paint.bounds(e)
+    local head, r = e.Head, e.Root
+    local top, ont = screen(head.Position + Vector3.new(0, head.Size.Y * 0.75, 0))
+    local bottom, onb = screen(r.Position - Vector3.new(0, 3.2, 0))
+    if not (ont and onb) then
+        return nil
+    end
+    local h = math.max(math.abs(bottom.Y - top.Y), 4)
+    local w = h * 0.55
+    local cx = (top.X + bottom.X) / 2
+    return Vector2.new(cx - w / 2, math.min(top.Y, bottom.Y)), Vector2.new(w, h)
+end
+
+function Paint.box3d(key, e, color)
+    local cf = e.Root.CFrame * CFrame.new(0, -0.5, 0)
+    local h = Vector3.new(2, 3, 1)
+    local corners = {}
+    for i, c in ipairs({ { -1, -1, -1 }, { 1, -1, -1 }, { 1, -1, 1 }, { -1, -1, 1 }, { -1, 1, -1 }, { 1, 1, -1 }, { 1, 1, 1 }, { -1, 1, 1 } }) do
+        local s, on = screen(cf * Vector3.new(c[1] * h.X / 2 * 1.1, c[2] * h.Y, c[3] * h.Z / 2 * 1.1))
+        if not on then
+            return
+        end
+        corners[i] = s
+    end
+    local edges = { { 1, 2 }, { 2, 3 }, { 3, 4 }, { 4, 1 }, { 5, 6 }, { 6, 7 }, { 7, 8 }, { 8, 5 }, { 1, 5 }, { 2, 6 }, { 3, 7 }, { 4, 8 } }
+    for i, ed in ipairs(edges) do
+        Draw.line(key .. "b3" .. i, corners[ed[1]], corners[ed[2]], color, 1)
+    end
+end
+
+function Paint.corners(key, pos, size, color)
+    local lx, ly = size.X / 4, size.Y / 5
+    local x0, y0, x1, y1 = pos.X, pos.Y, pos.X + size.X, pos.Y + size.Y
+    local segs = {
+        { x0, y0, x0 + lx, y0 }, { x0, y0, x0, y0 + ly }, { x1, y0, x1 - lx, y0 }, { x1, y0, x1, y0 + ly },
+        { x0, y1, x0 + lx, y1 }, { x0, y1, x0, y1 - ly }, { x1, y1, x1 - lx, y1 }, { x1, y1, x1, y1 - ly },
+    }
+    for i, s in ipairs(segs) do
+        Draw.line(key .. "c" .. i, Vector2.new(s[1], s[2]), Vector2.new(s[3], s[4]), color, 1.5)
+    end
+end
+
+function Paint.bar(key, pos, size, frac, color)
+    frac = math.clamp(frac, 0, 1)
+    Draw.rect(key .. "bg", pos - Vector2.new(1, 1), size + Vector2.new(2, 2), Color3.fromRGB(0, 0, 0), true)
+    local fill = Vector2.new(size.X, size.Y * frac)
+    Draw.rect(key .. "fg", Vector2.new(pos.X, pos.Y + size.Y - fill.Y), fill, color, true)
+end
+
+function Paint.tracerFrom()
+    local vs = workspace.CurrentCamera.ViewportSize
+    if S.TracerFrom == "Middle" then
+        return Vector2.new(vs.X / 2, vs.Y / 2)
+    elseif S.TracerFrom == "Mouse" then
+        return UserInputService:GetMouseLocation()
+    end
+    return Vector2.new(vs.X / 2, vs.Y - 2)
+end
+
+function Paint.arrow(key, worldPos, color)
+    local cam = workspace.CurrentCamera
+    local vs = cam.ViewportSize
+    local center = Vector2.new(vs.X / 2, vs.Y / 2)
+    local rel = cam.CFrame:PointToObjectSpace(worldPos)
+    local dir = Vector2.new(rel.X, -rel.Y)
+    if rel.Z > 0 then
+        dir = -dir
+    end
+    if dir.Magnitude < 1e-3 then
+        dir = Vector2.new(0, 1)
+    end
+    dir = dir.Unit
+    local radius = math.min(vs.X, vs.Y) * 0.3
+    local tip = center + dir * radius
+    local side = Vector2.new(-dir.Y, dir.X)
+    Draw.tri(key .. "arrow", tip, tip - dir * 14 + side * 7, tip - dir * 14 - side * 7, color)
+end
+
+-- the condition tags: what the game's body system says about them
+function Paint.condition(e)
+    local out = {}
+    local st = STATE_TEXT[World.state(e)]
+    if st then
+        out[#out + 1] = st
+    elseif e.Model:GetAttribute("BodyDown") == true then
+        out[#out + 1] = "Downed"
+    end
+    if num(e.Model:GetAttribute("BodyBleedRate")) > 0 then
+        out[#out + 1] = "Bleeding"
+    end
+    if World.surrendered(e) then
+        out[#out + 1] = "Surrendered"
+    end
+    if e.Model:GetAttribute("DraggedBy") ~= nil then
+        out[#out + 1] = "Dragged"
+    end
+    if e.Model:GetAttribute("Winded") == true then
+        out[#out + 1] = "Winded"
+    end
+    return out
+end
+
+function Paint.player(e, from)
+    local m = e.Model
+    local key = uid(m)
+    local head = e.Head
+    local dist = (head.Position - from).Magnitude
+    if dist > S.EspRange then
+        return
+    end
+    local visible = Paint.Seen[m] == true
+    local color = Paint.color(e, visible)
+    local pos, size = Paint.bounds(e)
+    if not pos then
+        if S.Arrows then
+            Paint.arrow(key, head.Position, color)
+        end
+        return
+    end
+    local ts = S.TextSize
+    if S.BoxType == "2D" then
+        Draw.rect(key .. "box", pos, size, color, false, 1.5)
+    elseif S.BoxType == "Corner" then
+        Paint.corners(key, pos, size, color)
+    elseif S.BoxType == "3D" then
+        Paint.box3d(key, e, color)
+    end
+    if S.HealthBar then
+        local hp = World.health(e)
+        local c = Color3.fromRGB(math.floor(255 * (1 - hp)), math.floor(200 * hp) + 55, 60)
+        Paint.bar(key .. "hp", Vector2.new(pos.X - 6, pos.Y), Vector2.new(3, size.Y), hp, c)
+    end
+    if S.ShowName then
+        Draw.text(key .. "top", Vector2.new(pos.X + size.X / 2, pos.Y - ts - 3), e.Name, color, ts)
+    end
+    local bottom = {}
+    if S.ShowWeapon then
+        local w = World.weapon(e)
+        if w then
+            bottom[#bottom + 1] = w
+        end
+    end
+    if S.ShowDistance then
+        bottom[#bottom + 1] = math.floor(dist) .. "m"
+    end
+    if S.ShowArmor then
+        local a = World.armor(e)
+        if a.Helmet or a.Vest then
+            bottom[#bottom + 1] = "[" .. (a.Helmet and a.Vest and "Helmet+Vest" or a.Helmet and "Helmet" or "Vest") .. "]"
+        end
+    end
+    if S.ShowStreak then
+        local ks = num(m:GetAttribute("KillStreak"))
+        if ks >= 2 then
+            bottom[#bottom + 1] = ks .. " streak"
+        end
+    end
+    local line2 = {}
+    if S.ShowCondition then
+        line2 = Paint.condition(e)
+    end
+    if #bottom > 0 then
+        Draw.text(key .. "bot", Vector2.new(pos.X + size.X / 2, pos.Y + size.Y + 2), table.concat(bottom, "  "), color, ts)
+    end
+    if #line2 > 0 then
+        Draw.text(key .. "bot2", Vector2.new(pos.X + size.X / 2, pos.Y + size.Y + ts + 4), table.concat(line2, "  "),
+            COLORS.Downed, ts)
+    end
+    if S.Tracers then
+        local s = screen(e.Root.Position - Vector3.new(0, 2.5, 0))
+        Draw.line(key .. "tr", Paint.tracerFrom(), s, color, 1)
+    end
+    if S.Skeleton then
+        for i, b in ipairs(R6_BONES) do
+            local a = b[1] == "Head" and head or m:FindFirstChild(b[1])
+            local c = m:FindFirstChild(b[2])
+            if a and c then
+                local sa, ona = screen(a.Position)
+                local sc, onc = screen(c.Position)
+                if ona and onc then
+                    Draw.line(key .. "sk" .. i, sa, sc, color, 1)
+                end
+            end
+        end
+    end
+    if S.HeadDot then
+        local sh, on, depth = screen(head.Position)
+        if on then
+            Draw.circle(key .. "hd", sh, math.clamp(350 / math.max(depth, 1), 2, 10), color, true, 1, 1)
+        end
+    end
+    if S.LookLine and head:IsA("BasePart") then
+        local a, ona = screen(head.Position)
+        local b, onb = screen(head.Position + head.CFrame.LookVector * 10)
+        if ona and onb then
+            Draw.line(key .. "look", a, b, COLORS.Look, 1.5)
+        end
+    end
+end
+
+function Paint.radar(from)
+    local cam = workspace.CurrentCamera
+    local vs = cam.ViewportSize
+    local size = S.RadarSize
+    local center = Vector2.new(vs.X - size / 2 - 16, size / 2 + 60)
+    Draw.circle("radarBg", center, size / 2, Color3.fromRGB(15, 15, 20), true, 1, 0.55, 40)
+    Draw.circle("radarRing", center, size / 2, ACCENT, false, 1.5, 0.9, 40)
+    Draw.line("radarX", center - Vector2.new(size / 2, 0), center + Vector2.new(size / 2, 0), Color3.fromRGB(70, 70, 80), 1)
+    Draw.line("radarY", center - Vector2.new(0, size / 2), center + Vector2.new(0, size / 2), Color3.fromRGB(70, 70, 80), 1)
+    Draw.circle("radarMe", center, 3, Color3.fromRGB(255, 255, 255), true, 1, 1)
+    local look = flat(cam.CFrame.LookVector)
+    local right = Vector3.new(-look.Z, 0, look.X)
+    for _, e in ipairs(World.refresh()) do
+        if not S.EnemiesOnly or World.enemy(e) then
+            local d = e.Root.Position - from
+            local p = Vector2.new(d:Dot(right), -d:Dot(look)) / S.RadarRange * (size / 2)
+            if p.Magnitude > size / 2 - 3 then
+                p = p.Unit * (size / 2 - 3)
+            end
+            Draw.circle("rd" .. uid(e.Model), center + p, 3, Paint.color(e, Paint.Seen[e.Model] == true), true, 1, 1)
+        end
+    end
+end
+
+function Paint.step()
+    if S.LowEnd then
+        Paint.Odd = not Paint.Odd
+        if Paint.Odd then
+            return
+        end
+    end
+    local cam = workspace.CurrentCamera
+    Draw.begin()
+    local from = cam.CFrame.Position
+    if S.ESP or S.NPCESP or S.Radar then
+        if (S.VisibleColors or S.Radar) and os.clock() - Paint.SeenAt > 0.2 then
+            Paint.SeenAt = os.clock()
+            local seen = {}
+            for _, e in ipairs(World.refresh()) do
+                if World.seen(e) then
+                    seen[e.Model] = true
+                end
+            end
+            Paint.Seen = seen
+        end
+        if S.ESP or S.NPCESP then
+            for _, e in ipairs(World.refresh()) do
+                if Paint.wanted(e) then
+                    pcall(Paint.player, e, from)
+                end
+            end
+        end
+        if S.Radar then
+            Paint.radar(from)
+        end
+    end
+    if S.Aimbot and S.FOVCircle then
+        Draw.circle("fov", Aim.center(), S.FOV, COLORS.FOV, S.FOVFilled, S.FOVThick, S.FOVAlpha, S.FOVSides)
+    end
+    if S.Aimbot and S.TargetLine and Aim.Target and Aim.Point then
+        local s, on = screen(Aim.Point)
+        if on then
+            Draw.line("targetLine", Aim.center(), s, COLORS.FOV, 1.5)
+        end
+    end
+    if S.AimWarn and #Warn.List > 0 then
+        local names = {}
+        for i, e in ipairs(Warn.List) do
+            if i > 3 then
+                break
+            end
+            names[#names + 1] = e.Name
+        end
+        Draw.text("aimwarn", Vector2.new(cam.ViewportSize.X / 2, 90), "AIMED AT BY: " .. table.concat(names, ", "), COLORS.Warn, 18)
+    end
+    Draw.finish()
+end
+
+---------------------------------------------------------------- object ESP: labels and chams
+
+local ESP = { Folder = nil, Tags = {}, Lights = {} }
+
+function ESP.folder()
+    if not (ESP.Folder and ESP.Folder.Parent) then
+        local f = Instance.new("Folder")
+        f.Name = "SARHUB_HC_ESP"
+        f.Parent = hiddenParent()
+        ESP.Folder = f
+    end
+    return ESP.Folder
+end
+
+function ESP.tag(key, adornee, text, color, up)
+    if not adornee then
+        return
+    end
+    local e = ESP.Tags[key]
+    if not e then
+        local bb = Instance.new("BillboardGui")
+        bb.Size = UDim2.fromOffset(230, 44)
+        bb.AlwaysOnTop = true
+        bb.LightInfluence = 0
+        bb.MaxDistance = 1e5
+        local lb = Instance.new("TextLabel")
+        lb.BackgroundTransparency = 1
+        lb.Size = UDim2.fromScale(1, 1)
+        lb.Font = Enum.Font.GothamBold
+        lb.TextSize = 13
+        lb.TextStrokeTransparency = 0.4
+        lb.TextWrapped = true
+        lb.Parent = bb
+        bb.Parent = ESP.folder()
+        e = { bb = bb, lb = lb }
+        ESP.Tags[key] = e
+    end
+    e.seen = true
+    e.bb.StudsOffset = Vector3.new(0, up or 3, 0)
+    if e.bb.Adornee ~= adornee then
+        e.bb.Adornee = adornee
+    end
+    if e.lb.Text ~= text then
+        e.lb.Text = text
+    end
+    e.lb.TextColor3 = color
+    e.lb.TextSize = S.TextSize
+end
+
+-- chams live in the script's own hidden folder and point at the body: nothing is put inside anyone's character
+function ESP.light(key, model, color)
+    local h = ESP.Lights[key]
+    if not h then
+        h = Instance.new("Highlight")
+        h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        h.Parent = ESP.folder()
+        ESP.Lights[key] = h
+    end
+    h:SetAttribute("seen", true)
+    if h.Adornee ~= model then
+        h.Adornee = model
+    end
+    h.FillColor = color
+    h.OutlineColor = color
+    h.FillTransparency = S.ChamsFill
+    h.OutlineTransparency = S.ChamsOutline and 0 or 1
+end
+
+local function within(p, range)
+    local c = workspace.CurrentCamera
+    return p and c and (p - c.CFrame.Position).Magnitude <= (range or S.EspRange)
+end
+
+local function dist(p)
+    local c = workspace.CurrentCamera
+    return math.floor(((p or c.CFrame.Position) - c.CFrame.Position).Magnitude) .. "m"
+end
+
+function ESP.render()
+    for _, e in pairs(ESP.Tags) do
+        e.seen = false
+    end
+    for _, h in pairs(ESP.Lights) do
+        h:SetAttribute("seen", false)
+    end
+    if S.CorpseESP then
+        local f = workspace:FindFirstChild("Corpses")
+        for _, m in ipairs(f and f:GetChildren() or {}) do
+            local p = posOf(m)
+            if m:IsA("Model") and within(p, 400) then
+                ESP.tag("corpse" .. uid(m), partOf(m), (S.Streamer and "Body" or m.Name) .. "  " .. dist(p), COLORS.Corpse, 2)
+            end
+        end
+    end
+    if S.GrenadeESP then
+        local f = workspace:FindFirstChild("Grenades")
+        for _, g in ipairs(f and f:GetChildren() or {}) do
+            local p = posOf(g)
+            if within(p, 300) then
+                ESP.tag("nade" .. uid(g), partOf(g), "GRENADE  " .. dist(p), COLORS.Grenade, 1.5)
+            end
+        end
+    end
+    if S.SpawnerESP or S.SupplyESP or S.ArmorGiverESP then
+        for _, sp in ipairs(Prompts.spots()) do
+            local want = (sp.Kind == "weapon" and S.SpawnerESP) or (sp.Kind == "ammo" and S.SupplyESP)
+                or (sp.Kind == "armor" and S.ArmorGiverESP)
+            if want and within(sp.Pos) then
+                local p = sp.Prompt
+                local label = sp.Kind == "weapon" and ((p and p.ObjectText ~= "" and p.ObjectText) or "Weapon")
+                    or sp.Kind == "ammo" and "Ammo" or ((p and p.ObjectText ~= "" and p.ObjectText) or "Armor")
+                local color = sp.Kind == "weapon" and COLORS.Item or sp.Kind == "ammo" and COLORS.Ammo or COLORS.Armor
+                local holder = (p and p.Parent and p.Parent:IsA("BasePart") and p.Parent) or partOf(sp.Inst)
+                ESP.tag("spot" .. uid(sp.Inst), holder, label .. "  " .. dist(sp.Pos), color, 2)
+            end
+        end
+    end
+    if S.Chams then
+        -- the closest 25 get a highlight (Roblox shows about 31 at once)
+        local cam = workspace.CurrentCamera.CFrame.Position
+        local list = {}
+        for _, e in ipairs(World.refresh()) do
+            if Paint.wanted(e) or (S.Chams and not S.ESP and (not S.EnemiesOnly or World.enemy(e)) and not e.Npc) then
+                list[#list + 1] = { e = e, d = (e.Root.Position - cam).Magnitude }
+            end
+        end
+        table.sort(list, function(a, b)
+            return a.d < b.d
+        end)
+        for i = 1, math.min(#list, 25) do
+            local e = list[i].e
+            if list[i].d <= S.EspRange then
+                ESP.light(uid(e.Model), e.Model, Paint.color(e, Paint.Seen[e.Model] == true))
+            end
+        end
+    end
+    for k, e in pairs(ESP.Tags) do
+        if not e.seen then
+            e.bb:Destroy()
+            ESP.Tags[k] = nil
+        end
+    end
+    for k, h in pairs(ESP.Lights) do
+        if not h:GetAttribute("seen") then
+            h:Destroy()
+            ESP.Lights[k] = nil
+        end
+    end
+end
+
+function ESP.unload()
+    for _, t in ipairs({ ESP.Tags, ESP.Lights }) do
+        for k, x in pairs(t) do
+            pcall(function()
+                if type(x) == "table" then
+                    x.bb:Destroy()
+                else
+                    x:Destroy()
+                end
+            end)
+            t[k] = nil
+        end
+    end
+    if ESP.Folder then
+        ESP.Folder:Destroy()
+        ESP.Folder = nil
+    end
+end
+
+boot("part ready: draw")
+---------------------------------------------------------------- low-end mode, anti AFK, servers and staff
+
+local fxConn, SavedFx = nil, {}
+local function hideFx(d)
+    if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") or d:IsA("Smoke") or d:IsA("Sparkles") or d:IsA("Fire") then
+        if SavedFx[d] == nil then
+            SavedFx[d] = d.Enabled
+        end
+        d.Enabled = false
+    end
+end
+
+local savedShadows = Lighting.GlobalShadows
+local function applyLowEnd(v)
+    pcall(function()
+        Window:SetSnow(not v)
+        Window:SetLights(not v)
+    end)
+    if fxConn then
+        fxConn:Disconnect()
+        fxConn = nil
+    end
+    if v then
+        savedShadows = Lighting.GlobalShadows
+        Lighting.GlobalShadows = false
+        task.spawn(function()
+            for i, d in ipairs(workspace:GetDescendants()) do
+                hideFx(d)
+                if i % 4000 == 0 then
+                    task.wait()
+                end
+            end
+        end)
+        fxConn = workspace.DescendantAdded:Connect(hideFx)
+    else
+        Lighting.GlobalShadows = savedShadows
+        for d, was in pairs(SavedFx) do
+            pcall(function()
+                d.Enabled = was
+            end)
+        end
+        SavedFx = {}
+    end
+    pcall(function()
+        settings().Rendering.QualityLevel = v and Enum.QualityLevel.Level01 or Enum.QualityLevel.Automatic
+    end)
+end
+
+-- Auto Rejoin: when Roblox shows a disconnect or kick message, rejoin the game
+pcall(function()
+    track(game:GetService("GuiService").ErrorMessageChanged:Connect(function(msg)
+        if S.AutoRejoin and alive and typeof(msg) == "string" and msg ~= "" then
+            task.delay(2, function()
+                if alive and S.AutoRejoin then
+                    pcall(TeleportService.Teleport, TeleportService, game.PlaceId, LP)
+                end
+            end)
+        end
+    end))
+end)
+
+-- Roblox kicks after 20 minutes without input
+local function afkStep()
+    if not S.AntiAFK or not due("afk", 60) then
+        return
+    end
+    if VIM then
+        pcall(function()
+            VIM:SendKeyEvent(true, Enum.KeyCode.F13, false, game)
+            VIM:SendKeyEvent(false, Enum.KeyCode.F13, false, game)
+        end)
+    end
+    pcall(function()
+        local vu = game:GetService("VirtualUser")
+        vu:CaptureController()
+        vu:ClickButton2(Vector2.new())
+    end)
+end
+track(LP.Idled:Connect(function()
+    if S.AntiAFK then
+        pcall(function()
+            local vu = game:GetService("VirtualUser")
+            vu:CaptureController()
+            vu:ClickButton2(Vector2.new())
+        end)
+    end
+end))
+
+local function serverHop(smallest)
+    note("Servers", "Looking for another server", "Info")
+    task.spawn(function()
+        local ok, dataT = pcall(function()
+            return HttpService:JSONDecode(game:HttpGet("https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"))
+        end)
+        local best, bestN
+        for _, s in ipairs(ok and type(dataT) == "table" and dataT.data or {}) do
+            local n = tonumber(s.playing) or 0
+            if s.id ~= game.JobId and n > 0 and n < (tonumber(s.maxPlayers) or 0) then
+                if not best or (smallest and n < bestN) or (not smallest and n > bestN) then
+                    best, bestN = s.id, n
+                end
+            end
+        end
+        if best then
+            TeleportService:TeleportToPlaceInstance(game.PlaceId, best, LP)
+        else
+            note("Servers", "No other server found, try again soon", "Warning")
+        end
+    end)
+end
+
+-- staff: the game's own admin check (Shared.CmdrConfig): its admins, the game's owner, server ranks and moderators
+local STAFF_IDS = { [1937021735] = true, [11024526456] = true }
+local Staff = { Told = {} }
+
+local function isStaff(p)
+    local C = M.Cmdr
+    if C and type(C.canOpen) == "function" then
+        local ok, r = pcall(C.canOpen, p)
+        if ok and r then
+            return true
+        end
+    end
+    if STAFF_IDS[p.UserId] or p:GetAttribute("ServerAdmin") ~= nil then
+        return true
+    end
+    return game.CreatorType == Enum.CreatorType.User and p.UserId == game.CreatorId
+end
+
+-- what happens when staff join: the When Staff Join dropdown, plus the Leave On Staff and Panic On Staff switches
+local function staffWatching()
+    return S.StaffWatch or S.StaffLeave or S.StaffPanic or S.StaffAction ~= "Notify"
+end
+
+function Staff.act()
+    local a = S.StaffAction
+    -- panic first, then change server
+    if (S.StaffPanic or a == "Panic" or a == "Panic + Leave") and Staff.Panic then
+        Staff.Panic()
+    end
+    if S.StaffLeave or a == "Leave" or a == "Panic + Leave" then
+        serverHop(false)
+    end
+end
+
+Staff.Here = {}
+function Staff.check(p)
+    if p == LP or not staffWatching() or Staff.Told[p.UserId] then
+        return
+    end
+    if isStaff(p) then
+        Staff.Told[p.UserId] = true
+        Staff.Here[p.UserId] = shown(p)
+        note("Staff Joined", shown(p) .. " joined the server (HELMETCAM staff).", "Warning", 8)
+        Staff.act()
+    end
+end
+
+-- a staff member who leaves gets a pop-up too
+function Staff.left(p)
+    local name = Staff.Here[p.UserId]
+    if not name then
+        return
+    end
+    Staff.Here[p.UserId] = nil
+    Staff.Told[p.UserId] = nil
+    if staffWatching() then
+        note("Staff Left", name .. " left the server.", "Success", 6)
+    end
+end
+
+function Staff.all()
+    for _, p in ipairs(Players:GetPlayers()) do
+        Staff.check(p)
+    end
+end
+
+-- players the game's own anti-cheat flagged (the "Ebb" attribute): their bodies are hidden from everyone else
+local function flagged()
+    local out = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p:GetAttribute("Ebb") == true then
+            out[#out + 1] = shown(p)
+        end
+    end
+    return out
+end
+
+boot("part ready: misc")
+
+---------------------------------------------------------------- UI (its own function so its locals get their own register budget)
+local cleanup, panic, slowStep, wake
+
+-- these use the game's own services, so they need the game's framework
+local LIVE_NEEDED = {
+    Aimbot = true, Triggerbot = true, AutoShoot = true, NoRecoil = true, NoShake = true, AutoReload = true, AutoFireMode = true,
+    CrouchShoot = true, AutoThrow = true, AutoGetUp = true, AutoGiveUp = true, AutoSprint = true, AutoTreatSelf = true,
+    AutoTreatTeam = true, AutoArmor = true, AutoOpenCases = true, AutoBuyCases = true, SkipCaseAnim = true,
+    AutoBuyWeapons = true, AutoLoadout = true, AutoGifts = true, AutoGroup = true, AutoVote = true, SkipShowcase = true,
+    KickGuard = true, NoPain = true, NoSuppress = true, NoRain = true, NoGrass = true, FreeCam = true, AutoGates = true,
+}
+
+local function buildUI()
+    Window = SAR:CreateWindow({
+        Title = "TheGreatSar | HELMETCAM",
+        Subtitle = "Made by TheGreatSar on scriptblox.com",
+        Folder = FOLDER,
+        OnDestroy = function()
+            if cleanup then
+                cleanup()
+            else
+                alive = false
+            end
+        end,
+    })
+    boot("menu window ready")
+    pcall(function()
+        Window:SetAccent(ACCENT)
+    end)
+
+    -- a loaded config brings its own values, so the mode preset stays out of the way
+    local rawLoad = Window.LoadConfig
+    Window.LoadConfig = function(self, name)
+        Loading = true
+        local a, b = rawLoad(self, name)
+        Loading = false
+        wake()
+        return a, b
+    end
+
+    local right, toggles = {}, {}
+    local made = 0
+    local function breathe()
+        made = made + 1
+        if made % 4 == 0 then
+            task.wait()
+        end
+    end
+
+    local function T(ch, k, title, desc, extra)
+        breathe()
+        UI[k] = ch:Toggle({
+            Title = title, Desc = desc, Flag = k, Default = S[k] or false, CallOnCreate = false,
+            Callback = function(v)
+                S[k] = v == true
+                if S[k] and not Loading and LIVE_NEEDED[k] and not Env.live then
+                    note(title, "Your executor can't reach the game's framework, so this can't run. Try Rescan in Misc.", "Warning", 5)
+                end
+                if right[k] then
+                    right[k]:Set(S[k], true)
+                end
+                if extra then
+                    extra(S[k])
+                end
+                wake()
+            end,
+        })
+        toggles[k] = UI[k]
+        return UI[k]
+    end
+    local function SL(ch, k, title, desc, min, max, inc, extra)
+        breathe()
+        UI[k] = ch:Slider({
+            Title = title, Desc = desc, Min = min, Max = max, Increment = inc, Default = S[k], Flag = k, CallOnCreate = false,
+            Callback = function(v)
+                S[k] = tonumber(v) or S[k]
+                if extra then
+                    extra(S[k])
+                end
+            end,
+        })
+    end
+    local function DD(ch, k, title, desc, values, extra, multi)
+        breathe()
+        UI[k] = ch:Dropdown({
+            Title = title, Desc = desc, Values = values, Default = S[k], Flag = k, Multi = multi, CallOnCreate = false,
+            Callback = function(v)
+                if v ~= nil then
+                    S[k] = v
+                    if extra then
+                        extra(v)
+                    end
+                end
+            end,
+        })
+        return UI[k]
+    end
+    local function BT(ch, title, desc, fn)
+        breathe()
+        ch:Button({ Title = title, Desc = desc, Callback = fn })
+    end
+    local function CP(ch, key0, title, desc)
+        breathe()
+        ch:ColorPicker({
+            Title = title, Desc = desc, Default = COLORS[key0], Flag = "Color" .. key0, CallOnCreate = false,
+            Callback = function(c)
+                if typeof(c) == "Color3" then
+                    COLORS[key0] = c
+                end
+            end,
+        })
+    end
+
+    ------------------------------------------------ Home
+    local Ho = Window:Tab({ Title = "Home" })
+    local MODE_TEXT = {
+        Legit = "Legit: smooth aim with a small circle and a little shake, Crosshair Fire waits like a person, 45% of the recoil and 40% of the shake stay, Strafe Dodge only reacts to aim right on you, you get up after a short pause, medical items only come out for heavy bleeding when nobody is shooting at you, and loot is only taken when you're next to it.",
+        Blatant = "Blatant: instant snap aim with a big circle, instant Crosshair Fire and Fire On Lock, no recoil and no shake, you get up the moment the game allows it, every wound gets treated, grenades go at single enemies, Strafe Dodge reacts to rougher aim with faster zigzags and the script walks to loot for you.",
+    }
+    local mc = Ho:Channel("general")
+    breathe()
+    UI.Mode = mc:Dropdown({
+        Title = "Mode", Desc = "Sets how hard the script acts.", Values = { "Legit", "Blatant" }, Default = S.Mode, Flag = "Mode",
+        CallOnCreate = false,
+        Callback = function(v)
+            if v == nil then
+                return
+            end
+            S.Mode = v
+            if not Loading then
+                for k, x in pairs(PRESETS[v] or {}) do
+                    S[k] = x
+                    if UI[k] then
+                        UI[k]:Set(x, true)
+                    end
+                end
+                wake()
+                note("Mode", v .. " applied.", v == "Legit" and "Success" or "Warning")
+            end
+            UI.ModeBox:SetDesc(MODE_TEXT[v] or MODE_TEXT.Legit)
+        end,
+    })
+    SL(mc, "ActionDelay", "Action Delay", "Extra wait in milliseconds between automatic actions, 0 is instant.", 0, 2000, 25)
+    UI.ModeBox = mc:Paragraph({ Title = "Current Mode", Content = MODE_TEXT.Legit })
+
+    -- the Difference channel: what each feature does in Legit and in Blatant
+    local df = Ho:Channel("difference")
+    for i, row in ipairs(DIFFERENCE) do
+        breathe()
+        df:Paragraph({ Title = row[1], Content = "Legit: " .. row[2] .. "\nBlatant: " .. row[3] })
+        if i % 3 == 0 and i < #DIFFERENCE then
+            df:Divider()
+        end
+    end
+    boot("menu tab: Home")
+
+    ------------------------------------------------ Aim
+    local Am = Window:Tab({ Title = "Aim" })
+    local al = Am:Channel("aim lock")
+    T(al, "Aimbot", "Aim Lock", "Turns your camera onto the best target inside the circle.")
+    DD(al, "AimTrigger", "Lock When", "When it locks on: holding right click, holding left click, or always.",
+        { "Right Click", "Left Click", "Always" })
+    DD(al, "AimPart", "Lock On", "Which of the game's hit zones it aims at.", { "Head", "Neck", "Chest", "Stomach", "Closest", "Random" })
+    T(al, "AimBarrel", "Barrel Aim", "Lines up your gun's real barrel, so hip fire and recoil still land.")
+    al:Divider()
+    SL(al, "AimSmooth", "Aim Speed", "How fast the camera moves onto the target, 1 is instant.", 0.05, 1, 0.05)
+    SL(al, "FirstSnap", "Snap Speed", "How fast it turns onto a new target in the first moment.", 0.05, 1, 0.05)
+    SL(al, "AimShake", "Hand Shake", "Adds a small natural wobble to the aim.", 0, 5, 0.1)
+    SL(al, "Deadzone", "Stop Zone", "Stops moving the camera this close to the target, in tenths of a degree.", 0, 20, 1)
+
+    local tg = Am:Channel("targeting")
+    DD(tg, "Priority", "Pick Targets By", "Who it locks onto first.", { "Crosshair", "Distance", "Unarmored", "Wounded" })
+    T(tg, "Sticky", "Stay On Target", "Keeps one target until it dies or you lose sight of it.")
+    SL(tg, "SwitchDelay", "Target Swap Wait", "Milliseconds it waits before moving to a new target.", 0, 1000, 10)
+    SL(tg, "AimDistance", "Aim Range", "Ignores targets farther than this, in studs.", 50, 3000, 25)
+    tg:Divider()
+    T(tg, "Prediction", "Lead Targets", "Aims ahead of moving targets by your gun's real bullet speed.")
+    SL(tg, "PredictAmount", "Lead Amount", "How far ahead it aims, 1 is exact.", 0, 2, 0.05)
+    T(tg, "DropFix", "Drop Compensation", "Aims a little higher on far targets so the bullet drop lands on them.")
+
+    local fl = Am:Channel("filters")
+    T(fl, "WallCheck", "Visible Only", "Only locks onto targets a bullet could reach, by the game's own bullet rules.")
+    T(fl, "VisibleParts", "Switch Hidden Zones", "Aims at another zone when the one you picked is behind cover.")
+    T(fl, "ArmorAim", "Skip Armored Zones", "Aims at the neck past a helmet and at the head past body armor.")
+    T(fl, "PauseReload", "Pause On Reload", "Stops aiming while your gun reloads.")
+    fl:Divider()
+    T(fl, "TeamCheck", "Ignore Team", "Skips teammates; in free for all everyone counts as an enemy.")
+    T(fl, "SkipDowned", "Ignore Downed", "Skips players who are knocked down or dying.")
+    T(fl, "SkipSurrendered", "Ignore Surrendered", "Skips players with their hands up.")
+    T(fl, "SkipFriends", "Ignore Friends", "Never locks onto your Roblox friends.")
+    T(fl, "TargetNPCs", "Lock Bots", "Also locks onto the game's bots.")
+
+    local cc = Am:Channel("circle")
+    T(cc, "FOVCircle", "Show Circle", "Draws the aim circle on your screen.")
+    SL(cc, "FOV", "Circle Size", "How big the circle is, in pixels.", 20, 800, 5)
+    DD(cc, "FOVFollow", "Circle Position", "The circle follows your mouse or stays in the middle of the screen.", { "Mouse", "Middle" })
+    cc:Divider()
+    T(cc, "FOVFilled", "Fill Circle", "Fills the circle in.")
+    SL(cc, "FOVThick", "Line Width", "How thick the circle's line is.", 1, 5, 0.5)
+    SL(cc, "FOVSides", "Circle Sides", "How round the circle is drawn.", 12, 100, 1)
+    SL(cc, "FOVAlpha", "Circle Opacity", "How see-through the circle is.", 0.1, 1, 0.05)
+    CP(cc, "FOV", "Circle Color", "The color of the circle and the lock line.")
+    T(cc, "TargetLine", "Lock Line", "Draws a line to the point it's aiming at.")
+    boot("menu tab: Aim")
+
+    ------------------------------------------------ Weapon
+    local We = Window:Tab({ Title = "Weapon" })
+    local fi = We:Channel("firing")
+    T(fi, "Triggerbot", "Crosshair Fire", "Shoots the moment your gun's barrel points at a target.")
+    SL(fi, "TriggerDelay", "Fire Delay", "Milliseconds it waits before shooting.", 0, 500, 5)
+    SL(fi, "TriggerDistance", "Fire Range", "How far it looks down the barrel, in studs.", 50, 3000, 25)
+    T(fi, "AutoShoot", "Fire On Lock", "Shoots whenever Aim Lock has a target lined up.")
+
+    local hd = We:Channel("handling")
+    T(hd, "NoRecoil", "Recoil Control", "Lowers your gun's kick by changing the gun's own recoil numbers.")
+    SL(hd, "RecoilLeft", "Recoil Kept", "Percent of the normal kick you keep.", 0, 100, 1)
+    T(hd, "NoShake", "Steady Camera", "Removes the helmet camera's shake from shots, blasts, jumps and pain.")
+    SL(hd, "ShakeLeft", "Shake Kept", "Percent of the normal shake you keep.", 0, 100, 1)
+    hd:Divider()
+    T(hd, "AutoReload", "Reload When Empty", "Reloads the moment your magazine runs out.")
+    T(hd, "AutoFireMode", "Full Auto Switch", "Switches your gun to full auto when it has it.")
+    T(hd, "CrouchShoot", "Crouch Fire", "Crouches while you shoot for steadier aim, then stands back up.")
+
+    local gr = We:Channel("grenades")
+    T(gr, "AutoThrow", "Auto Grenade", "Throws your grenade at groups of enemies, or snowballs at anyone, with the right arc.")
+    SL(gr, "ThrowRange", "Grenade Range", "How far away a grenade target can be, in studs.", 15, 120, 1)
+    SL(gr, "ThrowGroup", "Min Group", "How many enemies have to stand together before a grenade goes.", 1, 5, 1)
+    T(gr, "ThrowVisible", "Seen Targets Only", "Only throws at enemies you can see.")
+    boot("menu tab: Weapon")
+
+    ------------------------------------------------ Player
+    local Pl = Window:Tab({ Title = "Player" })
+    local mv = Pl:Channel("movement")
+    T(mv, "AutoDodge", "Strafe Dodge", "Strafes left and right the moment an enemy aims at you, even while you hold your keys.")
+    SL(mv, "DodgeAngle", "Dodge Trigger Angle", "How close to you their aim has to point before you dodge, in degrees.", 2, 15, 1)
+    T(mv, "AimWarn", "Aim Warning", "Tells you when an enemy points their gun at you.")
+    mv:Divider()
+    T(mv, "AutoSprint", "Always Sprint", "Sprints whenever you walk and aren't aiming or shooting.")
+    T(mv, "AutoGetUp", "Get Up Fast", "Holds stand for you the moment the game lets you get up.")
+    T(mv, "AutoGiveUp", "Quick Respawn", "Gives up straight away when you're dying, so you respawn sooner.")
+
+    local hl = Pl:Channel("healing")
+    T(hl, "AutoTreatSelf", "Self Heal", "Uses your bandage, tourniquet or first aid kit on your own wounds.")
+    T(hl, "AutoTreatTeam", "Heal Teammates", "Treats wounded players next to you for XP and money.")
+    T(hl, "TreatTeamOnly", "Own Team Only", "Only heals players on your team.")
+    hl:Divider()
+    T(hl, "AutoArmor", "Wear Armor", "Puts on any armor you carry.")
+
+    local lo = Pl:Channel("loot")
+    T(lo, "AutoAmmo", "Refill Ammo", "Takes ammo from supply boxes you walk past.")
+    T(lo, "AutoWeapons", "Grab Weapons", "Takes guns from weapon spawners you walk past.")
+    T(lo, "AutoArmorPickup", "Grab Armor", "Takes armor from armor givers you walk past.")
+    lo:Divider()
+    T(lo, "WalkPickups", "Walk To Loot", "Walks to the closest loot you turned on when no enemy is in sight.")
+    SL(lo, "PickupRange", "Loot Range", "How far it walks for loot, in studs.", 10, 200, 5)
+    boot("menu tab: Player")
+
+    ------------------------------------------------ Visuals
+    local Vi = Window:Tab({ Title = "Visuals" })
+    local pe = Vi:Channel("players")
+    T(pe, "ESP", "Show Players", "Shows players through walls.")
+    DD(pe, "BoxType", "Box Style", "The box drawn around players.", { "2D", "Corner", "3D", "None" })
+    T(pe, "ShowName", "Name", "Shows each player's name.")
+    DD(pe, "NameType", "Name Shown", "Display name or username.", { "Display Name", "Username" })
+    T(pe, "HealthBar", "Health", "Shows each player's health, or their blood when the game sends it.")
+    pe:Divider()
+    T(pe, "ShowDistance", "Range", "Shows how far away each player is.")
+    T(pe, "ShowWeapon", "Gun", "Shows each player's gun.")
+    T(pe, "ShowArmor", "Gear", "Shows who wears a helmet or body armor.")
+    T(pe, "ShowCondition", "Status", "Tags players who are downed, dying, bleeding, surrendered or dragged.")
+    T(pe, "ShowStreak", "Streak", "Shows each player's kill streak.")
+
+    local dr = Vi:Channel("drawings")
+    T(dr, "Tracers", "Snaplines", "Draws lines to players.")
+    DD(dr, "TracerFrom", "Line Start", "Where the lines start.", { "Bottom", "Middle", "Mouse" })
+    T(dr, "Skeleton", "Bones", "Draws each player's skeleton.")
+    T(dr, "HeadDot", "Head Marker", "Puts a dot on each player's head.")
+    T(dr, "LookLine", "View Lines", "Shows where each player is looking.")
+    T(dr, "Arrows", "Edge Arrows", "Points to players off your screen.")
+
+    local gw = Vi:Channel("glow")
+    T(gw, "Chams", "Glow", "Fills players with color through walls, from a folder outside their bodies.")
+    SL(gw, "ChamsFill", "Glow Fill", "How see-through the fill is.", 0, 1, 0.05)
+    T(gw, "ChamsOutline", "Glow Outline", "Draws an outline around them.")
+
+    local ob = Vi:Channel("objects")
+    T(ob, "NPCESP", "Show Bots", "Shows the game's bots.")
+    T(ob, "CorpseESP", "Show Bodies", "Shows dead bodies and whose they are.")
+    T(ob, "GrenadeESP", "Show Grenades", "Shows live grenades.")
+    ob:Divider()
+    T(ob, "SpawnerESP", "Show Gun Spawns", "Shows where to pick up guns and which gun.")
+    T(ob, "SupplyESP", "Show Ammo Boxes", "Shows ammo boxes.")
+    T(ob, "ArmorGiverESP", "Show Armor Spots", "Shows armor pickups.")
+
+    local mm = Vi:Channel("minimap")
+    T(mm, "Radar", "Minimap", "A small map in the corner with every player around you.")
+    SL(mm, "RadarSize", "Minimap Size", "How big the minimap is, in pixels.", 80, 320, 10)
+    SL(mm, "RadarRange", "Minimap Range", "How far the minimap reaches, in studs.", 30, 600, 10)
+
+    local sy = Vi:Channel("style")
+    T(sy, "TeamColors", "Color By Team", "Colors players by their team.")
+    T(sy, "VisibleColors", "Color By Sight", "Green when a player is in plain sight, red behind cover.")
+    T(sy, "EnemiesOnly", "Hide Teammates", "Only shows the other side.")
+    SL(sy, "EspRange", "Draw Range", "Hides drawings past this distance, in studs.", 50, 3000, 25)
+    SL(sy, "TextSize", "Label Size", "How big the text is.", 8, 24, 1)
+    SL(sy, "EspRefresh", "Update Rate", "Seconds between label updates; higher is lighter on low-end devices.", 0.02, 1, 0.01)
+    sy:Divider()
+    CP(sy, "Enemy", "Enemy Color", "The color for enemies.")
+    CP(sy, "Team", "Team Color", "The color for teammates.")
+    CP(sy, "Visible", "In Sight Color", "The color when a player is in plain sight.")
+    CP(sy, "Hidden", "Behind Cover Color", "The color when a player is behind cover.")
+    boot("menu tab: Visuals")
+
+    ------------------------------------------------ Screen
+    local Sc = Window:Tab({ Title = "Screen" })
+    local ef = Sc:Channel("effects")
+    T(ef, "NoPain", "Clear Pain Screen", "Removes the blur, grey screen, darkness, ringing and concussion wobble.")
+    T(ef, "NoSuppress", "No Bullet Blur", "Removes the blur from bullets flying past you.")
+    T(ef, "NoRain", "No Rain", "Turns off the rain and snow.")
+    T(ef, "NoGrass", "Hide Grass", "Hides the grass, only in your game.")
+    local lt = Sc:Channel("lighting")
+    T(lt, "Fullbright", "Bright Map", "Makes the map bright.")
+    T(lt, "NoFog", "Clear Fog", "Removes the fog.")
+    local ca = Sc:Channel("camera")
+    T(ca, "FOVChange", "Field Of View", "Sets your field of view; aiming still zooms in.")
+    SL(ca, "FOVValue", "View Angle", "Your field of view in degrees.", 30, 120, 1)
+    T(ca, "FreeCam", "Free Camera", "Flies your camera with WASD, E and Q; hold right mouse to look.")
+    local mp = Sc:Channel("map")
+    T(mp, "AutoGates", "Open Gates", "Presses gate buttons you walk up to.")
+    boot("menu tab: Screen")
+
+    ------------------------------------------------ Match
+    local Ma = Window:Tab({ Title = "Match" })
+    local vt = Ma:Channel("votes")
+    T(vt, "AutoVote", "Map Vote", "Votes for the mode and map you pick.")
+    DD(vt, "VoteMode", "Wanted Mode", "The mode it votes for.", { "Any", "Free For All", "Team Deathmatch", "Gun Game", "Snowball Fight" })
+    DD(vt, "VoteMap", "Wanted Map", "The map it votes for.", Round.mapNames())
+    vt:Divider()
+    T(vt, "KickGuard", "Block My Kick", "Votes no when a kick vote is against you.")
+    T(vt, "KickAlerts", "Kick Vote Alerts", "Tells you who started a kick vote and on whom.")
+    local tm = Ma:Channel("team")
+    T(tm, "SkipShowcase", "Skip Podium", "Skips the winner's podium dance.")
+    BT(tm, "Change Team", "Moves you to the other team when the game allows it.", function()
+        note("Change Team", Round.switchTeam() and "Asked the game." or "The game isn't ready.", "Info")
+    end)
+    local fd = Ma:Channel("feed")
+    T(fd, "KillLog", "Kill Feed", "Pops up your kills and who killed you.")
+    T(fd, "HitLog", "Hit Feed", "Pops up every hit the server confirmed.")
+    local logBox = fd:Paragraph({ Title = "Recent", Content = "Nothing yet." })
+    local roundBox = fd:Paragraph({ Title = "Round", Content = "Loading..." })
+    boot("menu tab: Match")
+
+    ------------------------------------------------ Progress: cases, the shop, cosmetics and free rewards
+    local Pr = Window:Tab({ Title = "Progress" })
+    local cs = Pr:Channel("cases")
+    T(cs, "AutoOpenCases", "Open Cases", "Opens every case you've earned.")
+    T(cs, "AutoBuyCases", "Buy Cases", "Buys cases with in-game money while there are items left to win.")
+    DD(cs, "CaseTypes", "Case Kinds", "Which cases it opens and buys.", { "Skin", "Charm", "Dance" }, nil, true)
+    SL(cs, "KeepMoney", "Money To Keep", "Money the buying features always leave you.", 0, 200000, 500)
+    T(cs, "SkipCaseAnim", "Skip Case Spin", "Jumps case reels to the end and closes them.")
+
+    local sh = Pr:Channel("store")
+    T(sh, "AutoBuyWeapons", "Buy Weapons", "Buys every weapon you don't own yet with in-game money.")
+    DD(sh, "BuyOrder", "Buy First", "Which weapon it buys first.", { "Cheapest", "Most Expensive" })
+    sh:Divider()
+    T(sh, "AutoLoadout", "Keep Loadout", "Keeps the main gun and sidearm you pick equipped.")
+    UI.PrimaryDD = DD(sh, "Primary", "Main Gun", "The main gun Keep Loadout equips.", Rew.labels("Primary"))
+    UI.SecondaryDD = DD(sh, "Secondary", "Sidearm", "The sidearm Keep Loadout equips.", Rew.labels("Secondary"))
+
+    local cm = Pr:Channel("cosmetics")
+    UI.SkinDD = DD(cm, "SkinPick", "Skin", "A skin you've unlocked.", Rew.labels("Skins"))
+    BT(cm, "Apply Skin", "Puts the skin you picked on its weapon.", function()
+        note("Skin", Rew.equipSkin() and "Equipped." or "Pick a skin first.", "Info")
+    end)
+    BT(cm, "Shuffle Skins", "Puts a random unlocked skin on every weapon you own.", function()
+        note("Skins", "Changed " .. Rew.randomSkins() .. " weapons.", "Info")
+    end)
+    cm:Divider()
+    UI.CharmDD = DD(cm, "CharmPick", "Charm", "A charm you've unlocked.", Rew.labels("Charms"))
+    UI.CharmWeaponDD = DD(cm, "CharmWeapon", "Charm On", "The weapon the charm hangs on.", Rew.labels("Weapons"))
+    BT(cm, "Apply Charm", "Hangs the charm on the weapon you picked.", function()
+        note("Charm", Rew.equipCharm() and "Equipped." or "Pick a charm and a weapon first.", "Info")
+    end)
+    cm:Divider()
+    UI.DanceDD = DD(cm, "DancePick", "Podium Dance", "A dance you own.", Rew.labels("Dances"))
+    BT(cm, "Apply Dance", "Sets the dance you do on the winner's podium.", function()
+        note("Dance", Rew.equipDance() and "Equipped." or "Pick a dance first.", "Info")
+    end)
+    local function refreshLists()
+        Rew.refreshLists()
+        for _, pair in ipairs({ { "PrimaryDD", "Primary" }, { "SecondaryDD", "Secondary" }, { "SkinDD", "Skins" },
+            { "CharmDD", "Charms" }, { "CharmWeaponDD", "Weapons" }, { "DanceDD", "Dances" } }) do
+            pcall(function()
+                UI[pair[1]]:Refresh(Rew.labels(pair[2]))
+            end)
+        end
+    end
+    BT(cm, "Reload Lists", "Reloads your weapons, skins, charms and dances.", function()
+        refreshLists()
+        note("Lists", "Updated.", "Success")
+    end)
+
+    local fr = Pr:Channel("free rewards")
+    T(fr, "AutoGifts", "Claim Gifts", "Claims gifts other players sent you.")
+    T(fr, "AutoGroup", "Claim Group Reward", "Claims the group reward once you're in the game's group.")
+    BT(fr, "Claim Now", "Asks the game for the group reward right now.", function()
+        note("Group Reward", Rew.group(true) and "Checking with the game." or "Already claimed or not ready.", "Info")
+    end)
+    local questBox = fr:Paragraph({ Title = "Quests", Content = "Loading..." })
+    boot("menu tab: Progress")
+
+    ------------------------------------------------ Misc
+    local Mi = Window:Tab({ Title = "Misc" })
+    local st = Mi:Channel("stats")
+    local statBox = st:Paragraph({ Title = "Session", Content = "Loading..." })
+    local flagBox = st:Paragraph({ Title = "Flagged Players", Content = "None." })
+
+    local sf = Mi:Channel("staff")
+    T(sf, "StaffWatch", "Staff Watch", "Tells you when HELMETCAM staff join or leave.", Staff.all)
+    DD(sf, "StaffAction", "When Staff Join", "What the script does when staff join.", { "Notify", "Panic", "Leave", "Panic + Leave" },
+        function()
+            Staff.all()
+        end)
+    sf:Divider()
+    T(sf, "StaffLeave", "Leave On Staff", "Changes server when staff join.", Staff.all)
+    T(sf, "StaffPanic", "Panic On Staff", "Turns every feature off when staff join.", Staff.all)
+
+    local su = Mi:Channel("your executor")
+    local function supportText()
+        local function yes(v, off)
+            return v and "Found" or "Missing (" .. off .. ")"
+        end
+        return string.format("Game framework: %s\nHidden bodies: %s\nPrompt press: %s\nDrawing: %s\nWraps: %d active\nConfigs: %s\nFPS cap: %s",
+            yes(Env.live, "every feature but the drawings, glow and the misc tools is off"),
+            Env.chars and "The game's own lookup" or "Found by name (slower)",
+            Env.prompt and "Instant in Blatant" or "Held like a player",
+            Env.drawing and "Drawing library" or "On-screen frames",
+            #Wrap.List,
+            yes(Env.files, "configs don't save"),
+            yes(Env.fps, "FPS cap off"))
+    end
+    local supBox = su:Paragraph({ Title = "Executor Support", Content = supportText() })
+    BT(su, "Rescan", "Checks your executor and the game's modules again.", function()
+        table.clear(Hung)
+        pcall(scanEnv)
+        restoreId()
+        table.clear(Staff.Told)
+        table.clear(told)
+        table.clear(World.Friends)
+        World.At, World.NamesAt = -1, -1e9
+        Mover.clear()
+        supBox:SetDesc(supportText())
+        refreshLists()
+        note("Support", "Scan finished.", "Success")
+    end)
+
+    local se = Mi:Channel("servers")
+    BT(se, "Rejoin", "Rejoins this server.", function()
+        if #Players:GetPlayers() <= 1 then
+            TeleportService:Teleport(game.PlaceId, LP)
+        else
+            TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LP)
+        end
+    end)
+    BT(se, "Server Hop", "Joins the fullest other server.", function()
+        serverHop(false)
+    end)
+    BT(se, "Small Server", "Joins the emptiest other server.", function()
+        serverHop(true)
+    end)
+    T(se, "AutoRejoin", "Auto Rejoin", "Rejoins the game when you get disconnected or kicked.")
+
+    local ms = Mi:Channel("script")
+    SL(ms, "Speed", "Script Speed", "How fast the automatic actions run, 100 is instant.", 1, 100, 1)
+    T(ms, "AntiAFK", "Anti AFK", "Stops Roblox kicking you for being idle.")
+    T(ms, "Streamer", "Streamer Mode", "Hides names in the menu and the drawings.", function(v)
+        pcall(function()
+            Window:SetProfile(v and { DisplayName = "Hidden", Username = "hidden" } or { DisplayName = LP.DisplayName, Username = LP.Name })
+        end)
+    end)
+    T(ms, "Notify", "Notifications", "Shows the script's pop-ups.")
+    ms:Divider()
+    T(ms, "LowEnd", "Low-End Mode", "Turns off shadows, effects and the menu snow.", applyLowEnd)
+    T(ms, "No3D", "Disable 3D Rendering", "Blank screen, lowest CPU use.", function(v)
+        pcall(function()
+            RunService:Set3dRenderingEnabled(not v)
+        end)
+    end)
+    breathe()
+    ms:Slider({
+        Title = "FPS Cap", Desc = "Highest FPS allowed.", Min = 30, Max = 360, Increment = 10, Default = 60, Flag = "FpsCap",
+        CallOnCreate = false,
+        Callback = function(v)
+            if Env.fps then
+                pcall(setfpscap, v)
+            else
+                note("FPS Cap", "Your executor doesn't support this.", "Warning")
+            end
+        end,
+    })
+    ms:Divider()
+
+    -- panic turns off every feature and leaves the style options and the staff switches as you set them
+    local KEEP = {}
+    for _, k in ipairs({ "Notify", "Streamer", "LowEnd", "No3D", "FOVCircle", "WallCheck", "TeamCheck", "SkipDowned",
+        "SkipSurrendered", "Sticky", "Prediction", "DropFix", "AimBarrel", "ArmorAim", "PauseReload", "VisibleParts",
+        "SkipFriends", "TargetNPCs", "FOVFilled", "TargetLine", "ShowName", "HealthBar", "ShowDistance", "ShowWeapon",
+        "ShowArmor", "ShowCondition", "ShowStreak", "TeamColors", "VisibleColors", "EnemiesOnly", "ChamsOutline",
+        "TreatTeamOnly", "ThrowVisible", "AutoRejoin", "StaffWatch", "StaffLeave", "StaffPanic" }) do
+        KEEP[k] = true
+    end
+    panic = function()
+        for k, el in pairs(toggles) do
+            if not KEEP[k] and el:Get() then
+                el:Set(false)
+            end
+        end
+        Act.releaseAll()
+        Mover.clear()
+        pcall(Mods.apply)
+        note("Panic", "Everything is off.", "Warning")
+    end
+    Staff.Panic = panic
+    BT(ms, "Panic", "Turns every feature off.", panic)
+    BT(ms, "Unload Script", "Removes the script completely.", function()
+        Window:Destroy()
+    end)
+
+    pcall(function()
+        Window:CreateSettingsTab()
+    end)
+    boot("menu tab: Misc")
+
+    for _, q in ipairs({ { "Aimbot", "Aim Lock" }, { "Triggerbot", "Crosshair Fire" }, { "ESP", "Show Players" }, { "Chams", "Glow" },
+        { "NoRecoil", "Recoil Control" }, { "AutoDodge", "Strafe Dodge" }, { "AutoGetUp", "Get Up Fast" } }) do
+        breathe()
+        right[q[1]] = Window.Right:Toggle({
+            Title = q[2], CallOnCreate = false,
+            Callback = function(v)
+                UI[q[1]]:Set(v)
+            end,
+        })
+    end
+    Window.Right:Button({ Title = "Panic", Callback = panic })
+
+    ------------------------------------------------ live text
+    local listsAt = -1e9
+    slowStep = function()
+        supBox:SetDesc(supportText())
+        if os.clock() - listsAt > 30 then
+            listsAt = os.clock()
+            refreshLists()
+        end
+        local prof = profile() or {}
+        Stat.StartMoney = Stat.StartMoney or prof.money
+        local kd = num(prof.deaths) > 0 and string.format("%.2f", num(prof.kills) / num(prof.deaths)) or tostring(num(prof.kills))
+        statBox:SetDesc(string.format(
+            "Money $%s  |  Made this session $%s\nLevel %s  |  XP %s  |  Matches %s\nKills %s  |  Deaths %s  |  K/D %s\nThis session: %d kills, %d deaths, %d hits\nTreated %d  |  Cases %d  |  Bought %d  |  Gifts %d  |  Pickups %d  |  Throws %d  |  Get ups %d\nRunning %d min  |  Status: %s",
+            short(prof.money), short(math.max(num(prof.money) - num(Stat.StartMoney, num(prof.money)), 0)),
+            tostring(prof.level or "?"), short(prof.xp), tostring(prof.matches or "?"), tostring(prof.kills or "?"),
+            tostring(prof.deaths or "?"), kd, Stat.Kills, Stat.Deaths, Stat.Hits, Stat.Treated, Stat.Opened, Stat.Bought,
+            Stat.Gifts, Stat.Pickups, Stat.Throws, Stat.GetUps, math.floor((os.clock() - Stat.Start) / 60), Stat.Status))
+        local fl = flagged()
+        flagBox:SetDesc(#fl > 0 and table.concat(fl, ", ") or "None.")
+        local q = {}
+        local quests = type(prof.quests) == "table" and prof.quests.list or {}
+        for _, x in ipairs(quests) do
+            if type(x) == "table" then
+                q[#q + 1] = string.format("%s: %d / %d  ($%s)", tostring(x.kind), num(x.progress), num(x.target), short(x.reward))
+            end
+        end
+        questBox:SetDesc(#q > 0 and table.concat(q, "\n") or "No quests loaded.")
+        logBox:SetDesc(#Round.Log > 0 and table.concat(Round.Log, "\n") or "Nothing yet.")
+        local rs = Round.state()
+        roundBox:SetDesc(string.format("Phase: %s\nMap: %s  |  Mode: %s", tostring(rs.phase or "?"), tostring(rs.mapName or "?"),
+            tostring(rs.mode or "?")))
+    end
+end
+
+boot("part ready: ui")
+
+---------------------------------------------------------------- main loops
+
+local failed = {}
+local function guard(name, fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok and not failed[name] then
+        failed[name] = true
+        note("TheGreatSar", name .. " had a problem: " .. tostring(err):sub(1, 90), "Error", 6)
+    end
+end
+
+local function set(text)
+    local t = {}
+    for k in text:gmatch("%S+") do
+        t[#t + 1] = k
+    end
+    return t
+end
+
+local function aimStep(dt)
+    guard("Aim Lock", Aim.step, dt)
+end
+
+local function paintStep()
+    guard("Drawings", Paint.step)
+end
+
+local function fightStep()
+    guard("Crosshair Fire", Trig.step)
+end
+
+local function moveStep()
+    guard("Walking", Mover.step)
+end
+
+local function brainStep()
+    guard("Gun settings", Mods.apply)
+    if not amAlive() then
+        return
+    end
+    guard("Body", Body.step)
+    guard("Healing", Medic.step)
+    guard("Wear Armor", ArmorJob.step)
+    guard("Loot", Pickup.step)
+    guard("Gun handling", Gun.step)
+    if S.AutoThrow then
+        guard("Auto Grenade", Throw.step)
+    end
+    if (S.AimWarn or S.AutoDodge) and due("warn", S.AutoDodge and 0.1 or 0.2) then
+        guard("Aim Warning", Warn.step)
+    end
+    guard("Strafe Dodge", Dodge.step)
+end
+
+local function shopStep()
+    guard("Rewards", Rew.step)
+    guard("Round", Round.step)
+    guard("World", View.step)
+    guard("Anti AFK", afkStep)
+end
+
+local function tagStep()
+    if due("tags", math.max(S.EspRefresh, S.LowEnd and 0.4 or 0.05)) then
+        guard("Show Players", ESP.render)
+    end
+end
+
+local BRAIN = "AutoGetUp AutoGiveUp AutoSprint AutoTreatSelf AutoTreatTeam AutoArmor AutoAmmo AutoWeapons AutoArmorPickup WalkPickups AutoReload AutoFireMode CrouchShoot AutoThrow AimWarn AutoDodge NoRecoil NoShake NoPain NoSuppress"
+local Systems = {
+    { Name = "Aim", Keys = set("Aimbot AutoThrow"), Run = aimStep, At = Enum.RenderPriority.Camera.Value, Raw = true },
+    { Name = "Paint", Keys = set("ESP NPCESP Radar AimWarn"), On = function()
+        return S.Aimbot and (S.FOVCircle or S.TargetLine)
+    end, Run = paintStep, At = Enum.RenderPriority.Last.Value + 5, Raw = true },
+    { Name = "Fight", Keys = set("Triggerbot AutoShoot"), Run = fightStep, Raw = true },
+    { Name = "Move", Keys = set("WalkPickups AutoTreatSelf AutoTreatTeam AutoDodge"), Run = moveStep, Event = "Stepped", Raw = true },
+    { Name = "Brain", Keys = set(BRAIN), Run = brainStep, Gap = 0.1, Raw = true },
+    { Name = "Shop", Keys = set("AutoOpenCases AutoBuyCases SkipCaseAnim AutoBuyWeapons AutoLoadout AutoGifts AutoGroup AutoVote SkipShowcase KickGuard KickAlerts NoRain NoGrass Fullbright NoFog FOVChange FreeCam AutoGates AntiAFK"),
+        Run = shopStep, Gap = 0.3, Raw = true },
+    { Name = "Tags", Keys = set("Chams CorpseESP GrenadeESP SpawnerESP SupplyESP ArmorGiverESP"), Run = tagStep, Raw = true },
+}
+local STEP = { Aim = "SARHUB_HC_Aim", Paint = "SARHUB_HC_Paint" }
+
+local function anyKey(sys)
+    for _, k in ipairs(sys.Keys) do
+        if S[k] then
+            return true
+        end
+    end
+    return sys.On ~= nil and sys.On() == true
+end
+
+local function step(sys, ...)
+    if not alive or sys.Gap and not due(sys.Name, sys.Gap) then
+        return
+    end
+    if sys.Raw then
+        sys.Run(...)
+    else
+        guard(sys.Name, sys.Run, ...)
+    end
+    if not sys.Seen then
+        sys.Seen = true
+        boot("running fine: " .. sys.Name)
+    end
+end
+
+-- one last run with everything off, so each part lets go of what it changed
+local function settle(name)
+    if name == "Paint" then
+        pcall(Draw.begin)
+        pcall(Draw.finish)
+    elseif name == "Tags" then
+        guard("Show Players", ESP.render)
+    elseif name == "Fight" then
+        pcall(Trig.release)
+    elseif name == "Move" then
+        pcall(Mover.clear)
+    elseif name == "Aim" then
+        Aim.reset()
+        Aim.Throw = nil
+    elseif name == "Brain" then
+        pcall(Body.release)
+        pcall(Mods.apply)
+        Pickup.Walking = false
+        table.clear(Warn.List)
+        Dodge.stop()
+        if Gun.Crouched then
+            Gun.Crouched = false
+            local mi = svc("MovementInput")
+            if mi and mi.stance == STANCE.Crouched then
+                pcall(mi.setStance, STANCE.Standing)
+            end
+        end
+    elseif name == "Shop" then
+        pcall(View.step)
+    end
+end
+
+-- every loop only exists while a feature that needs it is on. with everything off the script does nothing but keep its stats.
+wake = function()
+    if not alive then
+        return
+    end
+    for _, sys in ipairs(Systems) do
+        local on = anyKey(sys)
+        if on and not sys.Live then
+            sys.Live = true
+            if sys.At then
+                RunService:BindToRenderStep(STEP[sys.Name], sys.At, function(dt)
+                    step(sys, dt)
+                end)
+            else
+                sys.Conn = RunService[sys.Event or "Heartbeat"]:Connect(function(a, b)
+                    step(sys, sys.Event == "Stepped" and b or a)
+                end)
+            end
+        elseif sys.Live and not on then
+            sys.Live = false
+            if sys.At then
+                pcall(function()
+                    RunService:UnbindFromRenderStep(STEP[sys.Name])
+                end)
+            elseif sys.Conn then
+                sys.Conn:Disconnect()
+                sys.Conn = nil
+            end
+            timers[sys.Name], timers.tags = nil, nil
+            settle(sys.Name)
+        end
+    end
+end
+
+Mover.Dodge = function()
+    return Dodge.Dir
+end
+
+restoreId()
+buildUI()
+if not alive then
+    return
+end
+boot("menu finished")
+wake()
+guard("Kill Feed", Round.listen)
+-- staff who were already in the server when the script loaded (when a saved config turned watching on)
+Staff.all()
+
+track(Players.PlayerAdded:Connect(function(p)
+    task.delay(1, function()
+        if alive then
+            Staff.check(p)
+        end
+    end)
+end))
+track(Players.PlayerRemoving:Connect(function(p)
+    Staff.left(p)
+end))
+track(LP.CharacterAdded:Connect(function()
+    Act.Trigger = false
+    Mover.clear()
+    Body.Standing, Body.GivingUp, Body.CanSince = false, false, nil
+    Gun.Crouched = false
+    Tools.Gun = nil
+    Aim.reset()
+end))
+
+task.spawn(function()
+    while alive do
+        guard("Stats", slowStep)
+        task.wait(1)
+    end
+end)
+
+---------------------------------------------------------------- unload (shared by the menu, the close button and a re-run)
+cleanup = function()
+    if not alive then
+        return
+    end
+    pcall(Act.releaseAll)
+    pcall(Mover.clear)
+    pcall(Body.release)
+    alive = false
+    for _, sys in ipairs(Systems) do
+        if sys.Live and sys.At then
+            pcall(function()
+                RunService:UnbindFromRenderStep(STEP[sys.Name])
+            end)
+        elseif sys.Conn then
+            sys.Conn:Disconnect()
+        end
+    end
+    for _, c in ipairs(Conns) do
+        pcall(function()
+            c:Disconnect()
+        end)
+    end
+    pcall(Wrap.back)
+    pcall(Saved.all)
+    pcall(Mods.restoreAll)
+    for _, k in ipairs({ "Fullbright", "NoFog", "FOVChange", "NoRain", "NoGrass", "FreeCam", "AutoGates" }) do
+        S[k] = false
+    end
+    pcall(View.step)
+    pcall(function()
+        if S.LowEnd then
+            applyLowEnd(false)
+        end
+        if S.No3D then
+            RunService:Set3dRenderingEnabled(true)
+        end
+    end)
+    pcall(ESP.unload)
+    pcall(Draw.unload)
+    genv.SARHUB_HC_Unload = nil
+end
+
+genv.SARHUB_HC_Unload = function()
+    Window:Destroy()
+end
+
+note("TheGreatSar", "Loaded in Legit mode.", "Success", 5)
+boot("loaded, waiting for a feature")
+task.delay(10, function()
+    if alive then
+        boot("still running after 10 seconds")
+    end
+end)
