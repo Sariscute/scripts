@@ -1,0 +1,4272 @@
+--[[
+    SARHUB | Roburbia (PlaceId 88188124447968)
+    built on SAR UI (Sariscute/Sar-UI-Library, "second ver")
+
+    notes from the game file:
+      - Roburbia is a Sims style life game by Lumen Studio. coins are the EconomyBalance attribute, Cash is
+        PremiumBalance. money is kept on the server and job income is capped at 450 coins a minute.
+      - most things you do are queued like in The Sims: LifeSystem QueueInteraction {BuildId, InteractionId} and the
+        server walks your Sim to the furniture itself. furniture commands (TV, easel, gym, bookcase, chores) go to each
+        system's own remote with the model. the script sends the same messages the game's own menus send.
+      - fishing: the fight minigame runs on your side and you report the catch (Result {Caught, Perfect, Share}).
+        a perfect fight takes at least 5.8 seconds, so the script never reports one faster than that. the game's own
+        fight window loses the fish after about 2 seconds without input, so while Auto Fish runs the script reports
+        the fight instead of it (Wrap puts the game's function back on Unload).
+      - hospital: each treatment minigame ends with the score you send (Result {Session, Score}).
+      - cooking: the chop minigame is judged from the tap times you send against the game's own beat list.
+      - pets: your client runs the puppy and reports its needs every 20 seconds.
+      - snowball fight: a throw carries the target your client picked (Throw {Aim, Target}).
+      - the client has no anti-cheat, only performance reports. the server sees your position all the time, so
+        Move By starts on Walk in Legit. Teleport is there for Blatant.
+      - staff: the owner (2518248950), the admins and moderators on the game's own staff list (TitleConfig.Staff),
+        and rank 250+ in its community group (332868682). content creators are not counted.
+      - the game stops counting you as active after 300 seconds without input, Anti AFK keeps its Active signal going.
+      - needs, skills and chores use the furniture in your own lot (PlayerBuilds.Player_<your id>).
+      - menu layout: Home (Mode, Difference, Movement), Money, Life, Skills, Family, Town, Rewards, Visuals, Misc.
+]]
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local genv = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(genv.SARHUB_RB_Unload) == "function" then
+    pcall(genv.SARHUB_RB_Unload)
+end
+
+-- writes how far startup got to a small text file, so a crash shows which step it happened in
+local Boot = {}
+local function boot(step)
+    Boot.At = Boot.At or os.clock()
+    Boot[#Boot + 1] = string.format("%.2fs  %s", os.clock() - Boot.At, step)
+    if typeof(writefile) == "function" then
+        pcall(writefile, "SARHUB_RB_startup.txt", table.concat(Boot, "\n"))
+    end
+end
+boot("script started")
+
+---------------------------------------------------------------- services
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting = game:GetService("Lighting")
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+
+local PathfindingService = game:GetService("PathfindingService")
+local CollectionService = game:GetService("CollectionService")
+
+local LP = Players.LocalPlayer
+local FOLDER = "SARHUB_Roburbia"
+
+local okLib, SAR = pcall(function()
+    return loadstring(game:HttpGet("https://raw.githubusercontent.com/Sariscute/Sar-UI-Library/main/second%20ver"))()
+end)
+if not okLib or type(SAR) ~= "table" then
+    boot("menu library failed: " .. tostring(SAR))
+    return
+end
+boot("menu library ready")
+
+---------------------------------------------------------------- settings
+
+local NEEDS = { "Hunger", "Energy", "Hygiene", "Fun", "Comfort", "Bladder" }
+
+local S = {
+    Mode = "Legit", ActionDelay = 0, Speed = 100,
+    MoveBy = "Walk", TeleportStyle = "Short Hops", HopDistance = 12,
+
+    -- money
+    AutoFish = false, PerfectCatch = true, FishShift = true, FishSpot = "Nearest", AutoRod = false, EquipRod = "Best Owned",
+    AutoHospital = false, PerfectTreat = true, TreatScore = 92,
+    Job = "Fisher",
+    AutoTill = false, AutoPlant = false, AutoWater = false, AutoHarvest = false, AutoSellHarvest = false, Crop = "Pumpkin",
+    AutoPaint = false, AutoSellPaint = false, SellAbove = 0,
+
+    -- life
+    AutoNeeds = false, NeedsUnder = 35, Hunger = true, Energy = true, Hygiene = true, Fun = true, Comfort = true, Bladder = true,
+    EatFromBag = false, AutoWake = false, AutoWarm = false, AutoUmbrella = false,
+    AutoTrash = false, AutoLaundry = false, AutoIron = false, AutoVacuum = false, AutoMop = false, AutoMess = false,
+    AutoDishes = false, AutoRobot = false,
+
+    -- skills
+    AutoRead = false, AutoBuyBooks = false, AutoWorkout = false, AutoMusic = false, AutoComputer = false,
+    AutoCook = false, PerfectCook = false, StopAtMax = true,
+
+    -- family
+    AutoBaby = false, BabyUnder = 40, AutoBabyPlay = false, AutoTeach = false, AutoStory = false, AutoPotty = false,
+    FullPetNeeds = false, AutoPetCare = false,
+
+    -- town
+    AutoTalk = false, TalkRange = 60, FriendlyOnly = true, Horoscope = false,
+    SnowAim = false, AutoThrow = false, AutoScoop = false, SnowTarget = "Closest",
+    AlwaysRun = false, Place = "Founders Square", AutoMissions = false,
+
+    -- rewards
+    AutoDaily = false, AutoTiers = false, AutoTasks = false, AutoBonus = false, AutoBills = false, Code = "",
+    Title = "None", Emote = "Wave",
+
+    -- visuals
+    PlayerESP = false, ResidentESP = false, Fullbright = false, NoFog = false,
+
+    -- misc
+    StaffWatch = false, StaffLeave = false, StaffPanic = false, StaffAction = "Notify", AntiAFK = false, LowEnd = false,
+    No3D = false, Notify = true, Streamer = false, AutoRejoin = false,
+}
+
+-- the Mode switch moves these sliders and switches
+local PRESETS = {
+    Legit = { MoveBy = "Walk", TreatScore = 92, NeedsUnder = 35, BabyUnder = 40, TalkRange = 60, FriendlyOnly = true },
+    Blatant = { MoveBy = "Teleport", TreatScore = 100, NeedsUnder = 60, BabyUnder = 60, TalkRange = 200, FriendlyOnly = false },
+}
+
+-- what each mode does, shown in the Difference channel next to the Mode switch
+local DIFFERENCE = {
+    { "Move By", "Walks around walls at the game's own speed", "Teleports (Short Hops by default)" },
+    { "Auto Fish", "Cast power 0.6-0.99, hooks 0.25-0.6 s after the bite, 6-10 s fights", "Full power casts, hooks at once, 6 s fights" },
+    { "Perfect Catch", "A perfect fight about 70% of the time", "Every fish perfect" },
+    { "Perfect Treatment", "Scores around your Treatment Score after a normal minigame time", "Always full score after the shortest time" },
+    { "Perfect Cooking", "Taps within 30 ms of the beat and misses about 1 in 12", "Every beat exact" },
+    { "Auto Needs", "Tops a need up under 35%", "Tops a need up under 60%" },
+    { "Skills, Painting, Chores", "A short pause between actions", "Back to back" },
+    { "Auto Baby Care / Pets", "Cares under 40%, pet needs reported at 85-95%", "Cares under 60%, pet needs reported full" },
+    { "Auto Talk", "Residents within 60 studs, friendly topics only", "Any resident within 200 studs, every topic" },
+    { "Snowball Aim", "Targets within the game's 45 stud assist range", "Targets up to 60 studs" },
+    { "Claims and bills", "One at a time, 1-3 s apart", "As fast as the server answers" },
+}
+
+local ACCENT = Color3.fromRGB(255, 140, 40)
+local COLORS = {
+    Player = Color3.fromRGB(90, 180, 255),
+    Resident = Color3.fromRGB(255, 200, 90),
+}
+
+local Stat = { Start = os.clock(), Fish = 0, Perfect = 0, Patients = 0, Harvests = 0, Paintings = 0, Talks = 0, Chores = 0,
+    Throws = 0, Claims = 0, Status = "Idle", StartCoins = nil }
+local UI, Conns = {}, {}
+local alive, Loading = true, false
+local Window
+
+local function track(c)
+    Conns[#Conns + 1] = c
+    return c
+end
+
+local function blatant()
+    return S.Mode == "Blatant"
+end
+
+local function note(title, content, kind, time)
+    if S.Notify and Window and alive then
+        pcall(function()
+            Window:Notify({ Title = title, Content = content, Type = kind or "Info", Duration = time or 3 })
+        end)
+    end
+end
+
+local told = {}
+local function noteOnce(key, title, content, kind)
+    if not told[key] then
+        told[key] = true
+        note(title, content, kind or "Info", 5)
+    end
+end
+
+local timers = {}
+local function due(key, gap0)
+    if os.clock() - (timers[key] or -1e9) >= gap0 then
+        timers[key] = os.clock()
+        return true
+    end
+    return false
+end
+
+-- the Script Speed slider: 100 is instant, lower values stretch every wait the script makes
+local function gap(t)
+    local sp = math.clamp(S.Speed or 100, 1, 100)
+    return t * (100 / sp) + S.ActionDelay / 1000
+end
+
+local function num(v, d)
+    return typeof(v) == "number" and v == v and v or (d or 0)
+end
+
+local function rand(a, b)
+    return a + math.random() * (b - a)
+end
+
+local function short(n)
+    n = num(n)
+    local units = { "", "K", "M", "B" }
+    local i = 1
+    while math.abs(n) >= 1000 and i < #units do
+        n = n / 1000
+        i = i + 1
+    end
+    if i == 1 then
+        return tostring(math.floor(n))
+    end
+    return string.format("%.2f%s", n, units[i])
+end
+
+local function shown(p)
+    if S.Streamer then
+        return "Player"
+    end
+    if typeof(p) == "Instance" and p:IsA("Player") then
+        return p.DisplayName
+    end
+    return typeof(p) == "Instance" and p.Name or "?"
+end
+
+local function char()
+    return LP.Character
+end
+local function root()
+    local c = LP.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function hum()
+    local c = LP.Character
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+local function alive0()
+    local h = hum()
+    return h ~= nil and h.Health > 0 and root() ~= nil
+end
+
+local function coins()
+    return num(LP:GetAttribute("EconomyBalance"))
+end
+local function need(name)
+    return num(LP:GetAttribute("Need_" .. name), 100)
+end
+local function skillLevel(name)
+    return num(LP:GetAttribute("SkillLevel_" .. name), 1)
+end
+
+local function posOf(x)
+    if typeof(x) == "Vector3" then
+        return x
+    end
+    if typeof(x) == "CFrame" then
+        return x.Position
+    end
+    if typeof(x) ~= "Instance" then
+        return nil
+    end
+    if x:IsA("BasePart") then
+        return x.Position
+    end
+    if x:IsA("Model") then
+        local ok, p = pcall(function()
+            return x:GetPivot().Position
+        end)
+        return ok and p or nil
+    end
+    if x:IsA("Attachment") then
+        return x.WorldPosition
+    end
+    local part = x:FindFirstChildWhichIsA("BasePart", true)
+    return part and part.Position or nil
+end
+
+local function flatDist(a, b)
+    return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
+local function distTo(x)
+    local r, p = root(), posOf(x)
+    if not (r and p) then
+        return math.huge
+    end
+    return (r.Position - p).Magnitude
+end
+
+local function jsonAttr(inst, name)
+    local raw = inst and inst:GetAttribute(name)
+    if type(raw) ~= "string" or raw == "" then
+        return nil
+    end
+    local ok, v = pcall(HttpService.JSONDecode, HttpService, raw)
+    return ok and v or nil
+end
+
+local function csvSet(raw)
+    local set, list = {}, {}
+    if type(raw) == "string" then
+        for id in string.gmatch(raw, "[^,]+") do
+            set[id] = true
+            list[#list + 1] = id
+        end
+    end
+    return set, list
+end
+---------------------------------------------------------------- executor support, the game's modules and remotes
+
+local Env = {}
+local VIM
+
+-- some executors can only load the game's modules with the game's own thread level.
+-- the level the script started with is saved first and always put back, so the menu can still open after
+local START_ID = nil
+pcall(function()
+    START_ID = getthreadidentity()
+end)
+local function restoreId()
+    if START_ID and typeof(setthreadidentity) == "function" then
+        pcall(setthreadidentity, START_ID)
+    end
+end
+
+-- each load runs in its own thread and gets 2 seconds: a module that never answers is skipped instead of freezing the script
+local Hung = {}
+local function load(module)
+    if not module or Hung[module] or not module:IsA("ModuleScript") then
+        return nil
+    end
+    local done, result = false, nil
+    task.spawn(function()
+        local ok, r = pcall(require, module)
+        if not ok and START_ID and typeof(setthreadidentity) == "function" then
+            pcall(setthreadidentity, 2)
+            ok, r = pcall(require, module)
+            restoreId()
+        end
+        done, result = true, ok and r or nil
+    end)
+    local t = os.clock()
+    while not done and os.clock() - t < 2 do
+        task.wait()
+    end
+    restoreId()
+    if not done then
+        Hung[module] = true
+        boot("module did not answer: " .. module:GetFullName())
+    end
+    return result
+end
+
+local function at(root0, path)
+    local x = root0
+    for name in string.gmatch(path, "[^%.]+") do
+        x = x and x:FindFirstChild(name)
+    end
+    return x
+end
+
+local function rs(path)
+    return at(ReplicatedStorage, path)
+end
+
+-- every remote the features use, by the path the game's own scripts use
+local R = {}
+local REMOTES = {
+    FishEvent = "FishingSystem.Event", FishAsk = "FishingSystem.Ask",
+    Job = "EconomySystem.Remotes.JobRequest", Econ = "EconomySystem.Remotes.EconomyRequest",
+    Season = "SeasonSystem.Remotes.SeasonRequest", SeasonState = "SeasonSystem.Remotes.SeasonState",
+    Codes = "CodesSystem.Redeem", StarterGift = "StarterGift.Request", CommunityGift = "CommunityGift.Request",
+    Premium = "PremiumSystem.Request", Horoscope = "SocialSystem.Remotes.Horoscope", Titles = "TitleSystem.TitleRemote",
+    Emote = "LifeSystem.Remotes.Emote", Run = "LifeSystem.Remotes.SetRunning", Home = "LifeSystem.ReturnToClaimedLot",
+    Queue = "LifeSystem.Remotes.QueueInteraction", Cancel = "LifeSystem.Remotes.CancelAction",
+    Self = "LifeSystem.Remotes.SimSelfCommand", Talk = "LifeSystem.Remotes.ResidentTalk",
+    Puddle = "LifeSystem.Remotes.PuddleRequest", Garden = "GardenSystem.Request", Hospital = "HospitalSystem.Remote",
+    Reading = "ReadingSystem.Remotes.Request", Shelf = "ReadingSystem.Remotes.Shelf",
+    Cooking = "CookingSystem.Request", Minigame = "CookingSystem.Minigame",
+    Vacuum = "VacuumSystem.Request", Ironing = "IroningSystem.Request", Trash = "TrashSystem.Request",
+    Laundry = "LaundrySystem.LaundryRequest", DirtyLaundry = "LaundrySystem.DirtyLaundryRequest",
+    Mop = "HomeMop.Request", Appliance = "ApplianceKit.Request", BodyTemp = "BodyTemp.Request",
+    Umbrella = "UmbrellaSystem.Request", Inventory = "InventorySystem.Request", InventoryAsk = "InventorySystem.Ask",
+    BabyWorld = "BabySystem.Remotes.World", PetCommand = "PetSystem.Remotes.Command",
+    Snow = "SnowPlay.Remotes.FightRequest", Active = "LevelSystem.Remotes.Active",
+}
+
+-- the game's data and menu modules (read only, the script calls them like the game does)
+local M = {}
+local MODULES = {
+    Catalog = "BuildSystem.Catalog", EconConfig = "EconomySystem.EconomyConfig", FishConfig = "FishingSystem.Config",
+    SeasonConfig = "SeasonSystem.SeasonConfig", GardenConfig = "GardenSystem.Config", GardenMenu = "GardenSystem.Menu",
+    BookConfig = "ReadingSystem.BookConfig", ReadingMenu = "ReadingSystem.ReadingMenu", GymMenu = "GymSystem.Menu",
+    MusicMenu = "MusicSystem.Menu", PaintingMenu = "PaintingSystem.PaintingMenu", PaintingConfig = "PaintingSystem.PaintingConfig",
+    ComputerMenu = "ComputerSystem.Menu", TVMenu = "TelevisionSystem.TelevisionMenu",
+    TrashMenu = "TrashSystem.Menu", VacuumMenu = "VacuumSystem.VacuumMenu", LaundryMenu = "LaundrySystem.LaundryMenu",
+    DirtyLaundryMenu = "LaundrySystem.DirtyLaundryMenu", IroningMenu = "IroningSystem.IroningMenu",
+    MopMenu = "HomeMop.HomeMopMenu", ApplianceMenu = "ApplianceKit.Menu", Minigames = "CookingSystem.Minigames",
+    BabyConfig = "BabySystem.Config", BabyMenu = "BabySystem.Menu", PetConfig = "PetSystem.Config", PetMenu = "PetSystem.Menu",
+    EmoteCatalog = "LifeSystem.EmoteCatalog", TitleConfig = "TitleSystem.TitleConfig", TownPlaces = "LifeSystem.TownPlaces",
+    SkillConfig = "SkillSystem.SkillConfig", GiftConfig = "CommunityGift.Config", HospitalConfig = "HospitalSystem.Config",
+    SnowConfig = "SnowPlay.FightConfig", InvConfig = "InventorySystem.Config", Recipes = "CookingSystem.Recipes",
+    Fridge = "BuildSystem.FunctionalRefrigerator", Stove = "BuildSystem.FunctionalStove", Microwave = "BuildSystem.FunctionalMicrowave",
+    Coffee = "BuildSystem.FunctionalCoffee", BedTray = "LifeSystem.BedTray", Wellbeing = "BuildSystem.WellbeingCatalog",
+    ResidentMenu = "LifeSystem.ResidentMenu", TrashIdentity = "TrashSystem.Identity", ApplianceConfig = "ApplianceKit.Config", FishUI = "FishingSystem.UI", RecipeMenu = "CookingSystem.RecipeMenu",
+}
+
+local function scanEnv()
+    Env.files = typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
+    Env.fps = typeof(setfpscap) == "function"
+    Env.hui = typeof(gethui) == "function"
+    Env.prompt = typeof(fireproximityprompt) == "function"
+    local ok, v = pcall(function()
+        return game:GetService("VirtualInputManager")
+    end)
+    VIM = ok and v or nil
+    Env.keys = VIM ~= nil
+    local found = 0
+    for key, path in pairs(REMOTES) do
+        local r = rs(path)
+        R[key] = r
+        if r then
+            found += 1
+        end
+    end
+    Env.remotes, Env.remoteTotal = found, 0
+    for _ in pairs(REMOTES) do
+        Env.remoteTotal += 1
+    end
+    for key, path in pairs(MODULES) do
+        if type(M[key]) ~= "table" then
+            local r = load(rs(path))
+            M[key] = type(r) == "table" and r or nil
+        end
+    end
+    -- the live-copy check: the catalog has to be the game's running table, with its items filled in
+    Env.catalog = M.Catalog ~= nil and type(M.Catalog.Items) == "table" and next(M.Catalog.Items) ~= nil
+    Env.live = R.Queue ~= nil and R.Econ ~= nil
+end
+
+boot("loading the game's modules")
+do
+    local t = os.clock()
+    local ok, err = pcall(scanEnv)
+    if not ok then
+        boot("module scan error: " .. tostring(err))
+    end
+    while not Env.live and os.clock() - t < 10 do
+        task.wait(0.5)
+        pcall(scanEnv)
+    end
+    restoreId()
+end
+boot(("remotes %d/%d, catalog %s"):format(Env.remotes or 0, Env.remoteTotal or 0, Env.catalog and "live" or "missing"))
+
+-- sends a message to a remote the game uses; a missing remote just does nothing
+local function fire(key, ...)
+    local r = R[key]
+    if r and (r:IsA("RemoteEvent") or r:IsA("UnreliableRemoteEvent")) then
+        return (pcall(r.FireServer, r, ...))
+    end
+    return false
+end
+
+-- asks a RemoteFunction and waits for the answer (call it from its own thread); returns the answer table or nil
+local function ask(key, ...)
+    local r = R[key]
+    if not (r and r:IsA("RemoteFunction")) then
+        return nil
+    end
+    local ok, res = pcall(r.InvokeServer, r, ...)
+    restoreId()
+    return ok and res or nil
+end
+
+local function onEvent(key, fn)
+    local r = R[key]
+    if r and r:IsA("RemoteEvent") then
+        track(r.OnClientEvent:Connect(function(...)
+            if alive then
+                pcall(fn, ...)
+            end
+        end))
+        return true
+    end
+    return false
+end
+
+-- calls a function of a game module in a protected way, with the game's thread level when the executor needs it
+local function call(fn, ...)
+    if type(fn) ~= "function" then
+        return false, nil
+    end
+    local res = table.pack(pcall(fn, ...))
+    if not res[1] and START_ID and typeof(setthreadidentity) == "function" then
+        pcall(setthreadidentity, 2)
+        res = table.pack(pcall(fn, ...))
+        restoreId()
+    end
+    return res[1], table.unpack(res, 2, res.n)
+end
+
+-- the economy and job requests answer with {Ok, Message, ...}
+local function econ(action, arg)
+    local res = ask("Econ", action, arg)
+    return type(res) == "table" and res or { Ok = false }
+end
+local function job(action, arg)
+    local res = ask("Job", action, arg)
+    return type(res) == "table" and res or { Ok = false }
+end
+
+-- every game function or hook the script changes is saved here and put back on Unload
+local Wrap = { List = {} }
+function Wrap.set(tbl, key, fn)
+    if type(tbl) ~= "table" or type(tbl[key]) ~= "function" then
+        return false
+    end
+    local old = tbl[key]
+    local ok = pcall(function()
+        tbl[key] = fn(old)
+    end)
+    if ok then
+        Wrap.List[#Wrap.List + 1] = function()
+            pcall(function()
+                tbl[key] = old
+            end)
+        end
+    end
+    return ok
+end
+function Wrap.hook(undo)
+    Wrap.List[#Wrap.List + 1] = undo
+end
+function Wrap.back()
+    for i = #Wrap.List, 1, -1 do
+        pcall(Wrap.List[i])
+    end
+    table.clear(Wrap.List)
+end
+---------------------------------------------------------------- moving: walk around walls, or teleport (instant or short hops)
+
+local Move = { Token = 0, Busy = false, Status = "" }
+
+-- stops whatever move is running
+function Move.stop()
+    Move.Token += 1
+    local h = hum()
+    local r = root()
+    if h and r then
+        pcall(h.MoveTo, h, r.Position)
+    end
+end
+
+local function path(from, to)
+    local p = PathfindingService:CreatePath({ AgentRadius = 1.6, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 4 })
+    local ok = pcall(p.ComputeAsync, p, from, to)
+    if ok and p.Status == Enum.PathStatus.Success then
+        return p:GetWaypoints()
+    end
+    return nil
+end
+
+local function place(pos)
+    local r, h = root(), hum()
+    if r then
+        r.AssemblyLinearVelocity = Vector3.zero
+        r.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0)) * (r.CFrame - r.CFrame.Position)
+        -- an old walk target would pull you back after the jump
+        if h then
+            pcall(h.MoveTo, h, r.Position)
+        end
+    end
+end
+
+-- teleport: one jump, or a chain of short hops along the path so it never crosses a wall
+local function teleport(to, token)
+    local r = root()
+    if not r then
+        return false
+    end
+    if S.TeleportStyle == "Instant" then
+        place(to)
+        return true
+    end
+    local points = {}
+    local wps = path(r.Position, to)
+    if wps then
+        for _, wp in ipairs(wps) do
+            points[#points + 1] = wp.Position
+        end
+    else
+        points = { to }
+    end
+    local step = math.max(4, S.HopDistance)
+    local here = r.Position
+    for _, p in ipairs(points) do
+        while (p - here).Magnitude > step do
+            if token ~= Move.Token or not alive then
+                return false
+            end
+            here = here + (p - here).Unit * step
+            place(here)
+            task.wait(0.06)
+        end
+        here = p
+    end
+    place(to)
+    return true
+end
+
+-- walk: the path around walls, one waypoint at a time at the game's own speed, a fresh path when stuck
+local function walk(to, reach, token, timeout)
+    local started = os.clock()
+    local tries = 0
+    while alive and token == Move.Token and os.clock() - started < timeout do
+        local r, h = root(), hum()
+        if not (r and h) then
+            return false
+        end
+        if flatDist(r.Position, to) <= reach and math.abs(r.Position.Y - to.Y) < 8 then
+            return true
+        end
+        local wps = path(r.Position, to)
+        tries += 1
+        if not wps then
+            -- no path: walk straight for a moment, then try again
+            h:MoveTo(to)
+            task.wait(0.6)
+            if tries > 8 then
+                return false
+            end
+        else
+            local stuck = false
+            for i = 2, #wps do
+                if token ~= Move.Token or not alive or os.clock() - started > timeout then
+                    return false
+                end
+                local wp = wps[i]
+                if wp.Action == Enum.PathWaypointAction.Jump then
+                    h.Jump = true
+                end
+                h:MoveTo(wp.Position)
+                local t0 = os.clock()
+                local last = r.Position
+                while (flatDist(r.Position, wp.Position) > 2.2) and os.clock() - t0 < 2.5 do
+                    if token ~= Move.Token or not alive then
+                        return false
+                    end
+                    if flatDist(r.Position, to) <= reach then
+                        return true
+                    end
+                    task.wait(0.1)
+                end
+                if (r.Position - last).Magnitude < 0.5 and flatDist(r.Position, wp.Position) > 2.2 then
+                    -- stuck on a corner: a jump and a fresh path
+                    h.Jump = true
+                    stuck = true
+                    break
+                end
+            end
+            if not stuck and flatDist(r.Position, to) <= reach then
+                return true
+            end
+            if tries > 12 then
+                return false
+            end
+        end
+    end
+    return false
+end
+
+-- goes to a spot with the Move By option. returns true once you are within reach
+function Move.to(target, reach, timeout, why)
+    local to = posOf(target)
+    local r = root()
+    if not (to and r) then
+        return false
+    end
+    reach = reach or 4
+    if flatDist(r.Position, to) <= reach and math.abs(r.Position.Y - to.Y) < 8 then
+        return true
+    end
+    Move.Token += 1
+    local token = Move.Token
+    Move.Busy = true
+    Move.Status = why or "Moving"
+    Stat.Status = Move.Status
+    local ok
+    if S.MoveBy == "Teleport" then
+        -- lands a little short so the spot itself (a chair, a bed) stays free
+        local dir = (r.Position - to)
+        local land = dir.Magnitude > 0.1 and to + Vector3.new(dir.X, 0, dir.Z).Unit * math.min(reach * 0.6, 2.5) or to
+        ok = teleport(land, token)
+        task.wait(0.15)
+    else
+        ok = walk(to, reach, token, timeout or 60)
+    end
+    if token == Move.Token then
+        Move.Busy = false
+    end
+    return ok and (distTo(to) <= reach + 6)
+end
+---------------------------------------------------------------- your Sim: furniture, needs, skills, chores, cooking
+
+-- only one thing can use your body at a time: Travel > Fishing / Hospital > Snowball > Life
+local Body = { Owner = nil }
+local RANK = { Travel = 4, Fish = 3, Hospital = 3, Snow = 2, Life = 1 }
+function Body.take(who)
+    if Body.Owner == nil or Body.Owner == who or (RANK[who] or 0) > (RANK[Body.Owner] or 0) then
+        Body.Owner = who
+        return true
+    end
+    return false
+end
+function Body.free(who)
+    if Body.Owner == who then
+        Body.Owner = nil
+    end
+end
+function Body.mine(who)
+    return Body.Owner == who
+end
+
+-- true while the game has your Sim doing or walking to something
+local function simBusy()
+    local name = LP:GetAttribute("SimActionName")
+    if type(name) == "string" and name ~= "" then
+        return true
+    end
+    if LP:GetAttribute("SimActionPhase") == "Walking" then
+        return true
+    end
+    local q = jsonAttr(LP, "SimActionQueueJSON")
+    return type(q) == "table" and #q > 0
+end
+
+local function cancelAction()
+    fire("Cancel")
+end
+
+---------------------------------------------------------------- furniture
+
+local Furn = { List = {}, At = -1e9, Recent = {} }
+
+function Furn.lot()
+    local pb = workspace:FindFirstChild("PlayerBuilds")
+    return pb and pb:FindFirstChild("Player_" .. LP.UserId)
+end
+
+local EXTRA = { "SimPuddles", "BabyMess", "WallDoodles", "CookingRuntime" }
+
+-- everything you can use: the furniture in your lot, plus puddles, messes and food
+function Furn.scan(force)
+    if not force and os.clock() - Furn.At < (S.LowEnd and 15 or 6) then
+        return Furn.List
+    end
+    Furn.At = os.clock()
+    local list = {}
+    local lot = Furn.lot()
+    if lot then
+        for _, d in ipairs(lot:GetDescendants()) do
+            if d:IsA("Model") and d:GetAttribute("ItemId") ~= nil then
+                list[#list + 1] = d
+            end
+        end
+    end
+    for _, name in ipairs(EXTRA) do
+        local f = workspace:FindFirstChild(name)
+        if f then
+            for _, d in ipairs(f:GetDescendants()) do
+                if d:IsA("Model") and (d:GetAttribute("ItemId") ~= nil or d:GetAttribute("CookingFoodId") ~= nil) then
+                    list[#list + 1] = d
+                end
+            end
+        end
+    end
+    Furn.List = list
+    return list
+end
+
+local function item(m)
+    local cat = M.Catalog and M.Catalog.Items
+    return cat and cat[tostring(m:GetAttribute("ItemId") or "")]
+end
+
+local function freeFor(m)
+    local by = m:GetAttribute("SimReservedBy")
+    return by == nil or by == 0 or by == "" or by == LP.UserId or tostring(by) == tostring(LP.UserId)
+end
+
+-- runs a menu module function, nil when it errors
+local function menu(mod, fname, ...)
+    if not (mod and type(mod[fname]) == "function") then
+        return nil
+    end
+    local ok, r = call(mod[fname], ...)
+    return ok and r or nil
+end
+
+local function is(mod, m)
+    return menu(mod, "Is", m) == true
+end
+
+-- the options the game's own menu would show for a piece of furniture
+function Furn.options(m)
+    local it = item(m)
+    local o = it and it.SimInteractions or {}
+    o = type(o) == "table" and o or {}
+    for _, key in ipairs({ "Fridge", "Stove", "Microwave", "Coffee" }) do
+        if is(M[key], m) then
+            o = menu(M[key], "Menu", m, o) or o
+        end
+    end
+    o = menu(M.BedTray, "Menu", m, o) or o
+    o = menu(M.Wellbeing, "Menu", m, o) or o
+    if is(M.TVMenu, m) then
+        o = menu(M.TVMenu, "Menu", m) or o
+    end
+    if is(M.ComputerMenu, m) then
+        o = menu(M.ComputerMenu, "Menu", m) or o
+    end
+    if is(M.ReadingMenu, m) then
+        o = menu(M.ReadingMenu, "Menu", m) or o
+    else
+        o = menu(M.ReadingMenu, "SeatMenu", o) or o
+    end
+    if is(M.GymMenu, m) then
+        o = menu(M.GymMenu, "Menu", m) or o
+    end
+    if is(M.PaintingMenu, m) then
+        o = menu(M.PaintingMenu, "Menu", m) or o
+    end
+    if is(M.ApplianceMenu, m) then
+        o = menu(M.ApplianceMenu, "Menu", m) or o
+    end
+    return type(o) == "table" and o or {}
+end
+
+-- sends an option the same way the game's menu does when you click it
+function Furn.send(m, opt)
+    if type(opt) ~= "table" then
+        return false
+    end
+    if opt.PuddleCommand then
+        return fire("Puddle", m, opt.PuddleCommand)
+    elseif opt.ColdCommand then
+        return fire("BodyTemp", opt.ColdCommand)
+    elseif opt.SelfCommand then
+        return fire("Self", opt.SelfCommand)
+    elseif opt.ReadingCommand then
+        return fire("Reading", m, opt.ReadingCommand, opt.ReadingBook)
+    elseif opt.InventoryCommand then
+        return fire("Inventory", opt.InventoryCommand, m)
+    elseif opt.BabyCommand then
+        return (call(M.BabyMenu and M.BabyMenu.Send, m, opt))
+    elseif opt.PetCommand then
+        return (call(M.PetMenu and M.PetMenu.Send, m, opt))
+    elseif opt.GymCommand then
+        return (call(M.GymMenu and M.GymMenu.Send, m, opt))
+    elseif opt.MusicCommand then
+        return (call(M.MusicMenu and M.MusicMenu.Send, m, opt))
+    elseif opt.EaselCommand then
+        return (call(M.PaintingMenu and M.PaintingMenu.Send, m, opt))
+    elseif opt.ComputerCommand then
+        return (call(M.ComputerMenu and M.ComputerMenu.Send, m, opt))
+    elseif opt.TelevisionCommand then
+        return (call(M.TVMenu and M.TVMenu.Send, m, opt))
+    elseif opt.GardenCommand then
+        return (call(M.GardenMenu and M.GardenMenu.Command, m, opt))
+    elseif opt.ResidentCommand then
+        return (call(M.ResidentMenu and M.ResidentMenu.Send, m, opt))
+    elseif opt.HomeMopCommand then
+        return fire("Mop", m, opt.HomeMopCommand)
+    elseif opt.ApplianceCommand then
+        return fire("Appliance", m, opt.ApplianceCommand)
+    elseif opt.VacuumCommand then
+        return fire("Vacuum", m, opt.VacuumCommand)
+    elseif opt.IroningCommand then
+        return fire("Ironing", m, opt.IroningCommand, opt.IroningGarment)
+    elseif opt.TrashCommand then
+        return fire("Trash", m, opt.TrashCommand)
+    elseif opt.DirtyLaundryCommand then
+        return fire("DirtyLaundry", m, opt.DirtyLaundryCommand)
+    elseif opt.LaundryCommand then
+        return fire("Laundry", m, opt.LaundryCommand)
+    elseif opt.CookingAction then
+        return fire("Cooking", { Action = opt.CookingAction, FridgeId = m:GetAttribute("BuildId"), BabyId = opt.BakeBabyId })
+    elseif opt.CookingCommand then
+        return fire("Cooking", { Action = opt.CookingCommand, FoodId = opt.FoodId or m:GetAttribute("CookingFoodId"),
+            Position = opt.Position, BuildId = opt.BuildId })
+    end
+    local id = tostring(m:GetAttribute("BuildId") or "")
+    if id ~= "" and opt.Id then
+        return fire("Queue", { BuildId = id, InteractionId = tostring(opt.Id) })
+    end
+    return false
+end
+
+-- gets you next to the furniture first (Teleport jumps, Walk walks around walls), so the game's own walk is short
+local function near(m, why)
+    local d = distTo(m)
+    if S.MoveBy == "Teleport" and d > 10 then
+        Move.to(m, 5, 20, why)
+    elseif d > 14 then
+        Move.to(m, 8, 60, why)
+    end
+end
+
+-- each skill system marks the furniture with who is using it; everything else shows in your Sim's action
+local function usingBy(attr)
+    return function(m)
+        return simBusy() or (m ~= nil and attr ~= nil and tostring(m:GetAttribute(attr)) == tostring(LP.UserId))
+    end
+end
+
+-- starts an option and waits for the game to pick it up. returns true once your Sim is on it
+-- (furniture the game didn't take is skipped for 20 seconds, so nothing gets spammed)
+local function use(m, opt, why, busy)
+    busy = busy or usingBy(nil)
+    Stat.Status = why or tostring(opt.Name or "Busy")
+    near(m, why)
+    if Furn.send(m, opt) then
+        local t = os.clock()
+        while alive and os.clock() - t < 5 do
+            if busy(m) then
+                return true
+            end
+            task.wait(0.15)
+        end
+        if busy(m) then
+            return true
+        end
+    end
+    Furn.Recent[m] = os.clock()
+    return false
+end
+
+---------------------------------------------------------------- needs
+
+local function needOn(n)
+    return S[n] == true
+end
+
+local function threshold()
+    return S.NeedsUnder
+end
+
+-- the switched on needs under the threshold, lowest first (a need the game calls critical always comes first)
+local function lowNeeds()
+    local list = {}
+    for _, n in ipairs(NEEDS) do
+        if needOn(n) and need(n) < threshold() then
+            list[#list + 1] = n
+        end
+    end
+    table.sort(list, function(a, b)
+        return need(a) < need(b)
+    end)
+    local crit = LP:GetAttribute("SimCriticalNeed")
+    if type(crit) == "string" and crit ~= "" and needOn(crit) then
+        table.insert(list, 1, crit)
+    end
+    return list
+end
+
+-- how much an option gives to a need (continuous ones count as a full session)
+local function gain(opt, n)
+    local g = 0
+    if type(opt.Needs) == "table" then
+        g = math.max(g, num(opt.Needs[n]))
+    end
+    if type(opt.ContinuousNeeds) == "table" and num(opt.ContinuousNeeds[n]) > 0 then
+        g = math.max(g, num(opt.ContinuousNeeds[n]) * 25)
+    end
+    return g
+end
+
+local SKIP_OPT = { Submenu = true, ShopCommand = true, PetPage = true, BabyPage = true, ComputerPage = true,
+    TelevisionPage = true, IroningPage = true, BathPage = true, ResidentPage = true, Slider = true, HospitalPage = true }
+
+local function plain(opt)
+    for k in pairs(SKIP_OPT) do
+        if opt[k] ~= nil then
+            return false
+        end
+    end
+    -- options that spend coins on something are left alone
+    return opt.Price == nil and opt.Cost == nil and opt.ShopAction == nil and opt.GroceryAisle == nil
+end
+
+-- the best furniture for a need: most gain, close by, not taken by someone else
+local function bestFor(n)
+    local bestM, bestO, bestScore = nil, nil, 0
+    for _, m in ipairs(Furn.scan()) do
+        if m.Parent and freeFor(m) and not (Furn.Recent[m] and os.clock() - Furn.Recent[m] < 20) then
+            for _, opt in ipairs(Furn.options(m)) do
+                if type(opt) == "table" and plain(opt) then
+                    local g = gain(opt, n)
+                    if g > 0 then
+                        local score = g / (1 + distTo(m) / 60)
+                        if score > bestScore then
+                            bestM, bestO, bestScore = m, opt, score
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestM, bestO
+end
+
+-- a snack from your bag, one bite at a time (Eat From Bag)
+local function eatFromBag()
+    local state = ask("InventoryAsk", "State")
+    local items = type(state) == "table" and state.Items
+    local cfg = M.InvConfig and M.InvConfig.Items
+    if type(items) ~= "table" or type(cfg) ~= "table" then
+        return false
+    end
+    local now = num(state.Now)
+    for _, it in ipairs(items) do
+        local def = cfg[it.Id]
+        if def and def.Kind == "Snack" and num(it.Ready) - now <= 0 then
+            Stat.Status = "Eating a snack"
+            fire("Inventory", "Use", it.Id)
+            task.wait(gap(0.45))
+            for _ = 1, 6 do
+                if not alive or need("Hunger") >= 95 then
+                    break
+                end
+                fire("Inventory", "Eat", nil)
+                task.wait(gap(blatant() and 0.6 or rand(1.1, 1.6)))
+            end
+            fire("Inventory", "PutAway")
+            return true
+        end
+    end
+    return false
+end
+
+-- holds an action until the need is full (or something more important comes up)
+local function hold(n, watch, busy, m)
+    local t = os.clock()
+    busy = busy or usingBy(nil)
+    while alive and busy(m) and os.clock() - t < 240 do
+        if not Body.mine("Life") then
+            cancelAction()
+            return
+        end
+        if n and need(n) >= 97 then
+            if LP:GetAttribute("SimActionPersistent") == true then
+                cancelAction()
+            end
+            return
+        end
+        if watch and watch() then
+            cancelAction()
+            return
+        end
+        task.wait(0.3)
+    end
+end
+
+local Life = { NoFurn = {} }
+
+function Life.needs()
+    if not S.AutoNeeds then
+        return false
+    end
+    for _, n in ipairs(lowNeeds()) do
+        if n == "Hunger" and S.EatFromBag and eatFromBag() then
+            return true
+        end
+        local m, opt = bestFor(n)
+        if m then
+            Life.NoFurn[n] = nil
+            if use(m, opt, "Topping up " .. n) then
+                hold(n)
+            end
+            return true
+        end
+        Life.NoFurn[n] = os.clock()
+        noteOnce("noneed" .. n, "Auto Needs", "Nothing in your lot raises " .. n .. ".", "Warning")
+    end
+    return false
+end
+
+---------------------------------------------------------------- skills
+
+local MAXLVL = 10
+local function skillDone(skill)
+    return S.StopAtMax and skillLevel(skill) >= MAXLVL
+end
+
+local function findModel(test)
+    local best, bd = nil, math.huge
+    for _, m in ipairs(Furn.scan()) do
+        if m.Parent and freeFor(m) and not (Furn.Recent[m] and os.clock() - Furn.Recent[m] < 20) then
+            local ok, yes = pcall(test, m)
+            if ok and yes then
+                local d = distTo(m)
+                if d < bd then
+                    best, bd = m, d
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- a need dropped under the threshold: stop the skill and go top it up
+local function needsCall()
+    if not S.AutoNeeds then
+        return false
+    end
+    for _, n in ipairs(lowNeeds()) do
+        if not (Life.NoFurn[n] and os.clock() - Life.NoFurn[n] < 60) then
+            return true
+        end
+    end
+    return false
+end
+
+local Skill = {}
+
+-- reading the skill book for the skill with the lowest level (buys the right volume with Auto Buy Books)
+function Skill.read()
+    local case = findModel(function(m)
+        return is(M.ReadingMenu, m)
+    end)
+    if not case then
+        return false
+    end
+    local res = ask("Shelf", "State", case)
+    local st = type(res) == "table" and res.State
+    if type(st) ~= "table" then
+        return false
+    end
+    local owned = type(st.Owned) == "table" and st.Owned or {}
+    local books = M.BookConfig and M.BookConfig.Books or {}
+    local pick, pickLvl, buy = nil, math.huge, nil
+    for _, b in ipairs(books) do
+        if b.Kind == "Skill" and not skillDone(b.Skill) then
+            local lvl = skillLevel(b.Skill)
+            if lvl >= num(b.From, 1) and lvl < num(b.To, 10) and lvl < pickLvl then
+                if owned[b.Id] then
+                    pick, pickLvl, buy = b, lvl, nil
+                elseif S.AutoBuyBooks and num(st.Balance, coins()) >= num(b.Price) then
+                    pick, pickLvl, buy = b, lvl, b
+                end
+            end
+        end
+    end
+    if not pick then
+        return false
+    end
+    if buy then
+        local r = ask("Shelf", "Buy", case, buy.Id)
+        if not (type(r) == "table" and type(r.State) == "table" and r.State.Owned and r.State.Owned[buy.Id]) then
+            return false
+        end
+        note("Auto Buy Books", "Bought " .. tostring(buy.Title or buy.Id) .. ".", "Success")
+    end
+    local reading = function()
+        local c = char()
+        return simBusy() or (c ~= nil and c:GetAttribute("ReadingBook") ~= nil)
+    end
+    if use(case, { ReadingCommand = "Read", ReadingBook = pick.Id }, "Reading " .. tostring(pick.Title or pick.Id), reading) then
+        hold(nil, function()
+            return needsCall() or skillDone(pick.Skill) or skillLevel(pick.Skill) >= num(pick.To, 10)
+        end, reading)
+    end
+    return true
+end
+
+local function simple(modKey, skill, why, attr)
+    if skillDone(skill) then
+        return false
+    end
+    local m = findModel(function(x)
+        return is(M[modKey], x)
+    end)
+    if not m then
+        return false
+    end
+    local opts = Furn.options(m)
+    local opt = opts[1]
+    if type(opt) ~= "table" then
+        return false
+    end
+    local busy = usingBy(attr)
+    if use(m, opt, why, busy) then
+        hold(nil, function()
+            return needsCall() or skillDone(skill)
+        end, busy, m)
+    end
+    return true
+end
+
+function Skill.workout()
+    return simple("GymMenu", "Fitness", "Working out", "GymUser")
+end
+
+function Skill.music()
+    if skillDone("Music") then
+        return false
+    end
+    local m = findModel(function(x)
+        local it = item(x)
+        return it ~= nil and it.ObjectType == "Music"
+    end)
+    if not m then
+        return false
+    end
+    local busy = usingBy("MusicUser")
+    if use(m, { MusicCommand = "Play" }, "Playing music", busy) then
+        hold(nil, function()
+            return needsCall() or skillDone("Music")
+        end, busy, m)
+    end
+    return true
+end
+
+-- Practice Programming until Logic is maxed, then Freelance Work (coins)
+function Skill.computer()
+    local m = findModel(function(x)
+        return is(M.ComputerMenu, x)
+    end)
+    if not m then
+        return false
+    end
+    local activity = skillDone("Logic") and "Freelance" or "Program"
+    if activity == "Freelance" and need("Fun") < 15 then
+        return false
+    end
+    local busy = usingBy("ComputerUser")
+    if use(m, { ComputerCommand = "Use", ComputerActivity = activity }, activity == "Program" and "Programming" or "Freelance work", busy) then
+        hold(nil, function()
+            return needsCall() or (activity == "Program" and skillDone("Logic"))
+        end, busy, m)
+    end
+    return true
+end
+
+-- paints, then sells (or scraps anything under Sell Above) when it is done
+function Skill.paint()
+    local easel = findModel(function(x)
+        return is(M.PaintingMenu, x)
+    end)
+    if not easel then
+        return false
+    end
+    local progress = easel:GetAttribute("EaselProgress")
+    if type(progress) == "number" and progress >= 1 then
+        if not S.AutoSellPaint then
+            return false
+        end
+        local value = num(easel:GetAttribute("EaselValue"))
+        near(easel, "Selling a painting")
+        if value >= S.SellAbove then
+            call(M.PaintingMenu.Send, easel, { EaselCommand = "Sell" })
+            Stat.Paintings += 1
+            note("Auto Sell Paintings", "Sold a painting for " .. short(value) .. " coins.", "Success")
+        else
+            call(M.PaintingMenu.Send, easel, { EaselCommand = "Scrap" })
+        end
+        task.wait(gap(1.5))
+        return true
+    end
+    if not S.AutoPaint or (skillDone("Painting") and not S.AutoSellPaint) then
+        return false
+    end
+    local busy = usingBy("EaselPainter")
+    if use(easel, { EaselCommand = "Paint" }, "Painting", busy) then
+        hold(nil, function()
+            local p = easel:GetAttribute("EaselProgress")
+            return needsCall() or (type(p) == "number" and p >= 1)
+        end, busy, easel)
+    end
+    return true
+end
+
+---------------------------------------------------------------- cooking
+
+local Cook = { Recipes = nil, At = 0 }
+onEvent("Cooking", function(data)
+    if type(data) == "table" and data.Event == "Recipes" then
+        Cook.Recipes, Cook.At = data.Options, os.clock()
+    end
+end)
+
+local function myMeal()
+    local f = workspace:FindFirstChild("CookingRuntime")
+    for _, m in ipairs(f and f:GetChildren() or {}) do
+        if m:GetAttribute("CookingOwnerUserId") == LP.UserId and m:GetAttribute("CookingKind") == "Meal" then
+            return m
+        end
+    end
+    return nil
+end
+
+-- cooks the best recipe you can make, then eats it when hungry
+function Life.cook()
+    if not S.AutoCook then
+        return false
+    end
+    local hungry = need("Hunger") < 90
+    if not hungry and skillDone("Cooking") then
+        return false
+    end
+    local meal = myMeal()
+    if meal then
+        if hungry then
+            local state = meal:GetAttribute("CookingState")
+            if state == "Placed" or state == "Held" then
+                near(meal, "Eating")
+                fire("Cooking", { Action = "Eat", FoodId = meal:GetAttribute("CookingFoodId") })
+                task.wait(gap(1))
+                hold("Hunger")
+                return true
+            end
+        end
+        return false
+    end
+    if LP:GetAttribute("CookingBusy") then
+        return false
+    end
+    local fridge = findModel(function(x)
+        return is(M.Fridge, x)
+    end)
+    if not fridge then
+        return false
+    end
+    near(fridge, "Cooking")
+    Cook.Recipes = nil
+    fire("Cooking", { Action = "OpenRecipes", FridgeId = fridge:GetAttribute("BuildId") })
+    local t = os.clock()
+    while alive and not Cook.Recipes and os.clock() - t < 5 do
+        task.wait(0.1)
+    end
+    local best, lvl = nil, -1
+    for _, r in ipairs(type(Cook.Recipes) == "table" and Cook.Recipes or {}) do
+        if r.Available == true and num(r.Level) > lvl and num(r.Price) <= coins() then
+            best, lvl = r, num(r.Level)
+        end
+    end
+    if not best then
+        noteOnce("nocook", "Auto Cook", "No recipe you can cook right now (check your groceries).", "Warning")
+        return false
+    end
+    Stat.Status = "Cooking " .. tostring(best.Id)
+    fire("Cooking", { Action = "ChooseRecipe", RecipeId = best.Id, FridgeId = fridge:GetAttribute("BuildId") })
+    -- the game's recipe window opened when the list came in; close it like picking a recipe does
+    menu(M.RecipeMenu, "Close")
+    task.wait(gap(1.5))
+    t = os.clock()
+    while alive and Body.mine("Life") and (LP:GetAttribute("CookingBusy") or simBusy()) and os.clock() - t < 240 do
+        task.wait(0.3)
+    end
+    return true
+end
+
+-- Perfect Cooking: taps the chop minigame on the game's own beat list
+local Chop = { Epoch = nil }
+local function onKitchen()
+    local c = char()
+    if not (S.PerfectCook and c) then
+        return
+    end
+    local act, epoch = c:GetAttribute("KitchenAct"), c:GetAttribute("KitchenActAt")
+    if act ~= "Chop" or type(epoch) ~= "number" or Chop.Epoch == epoch then
+        return
+    end
+    Chop.Epoch = epoch
+    local beats = menu(M.Minigames, "Beats", "Chop")
+    if type(beats) ~= "table" then
+        return
+    end
+    task.spawn(function()
+        for _, b in ipairs(beats) do
+            if not alive or Chop.Epoch ~= epoch then
+                return
+            end
+            local at = num(b.T)
+            local off = blatant() and 0 or rand(-0.03, 0.03)
+            local wait0 = epoch + at + off - workspace:GetServerTimeNow()
+            if wait0 > 0 then
+                task.wait(wait0)
+            end
+            if blatant() or math.random(12) ~= 1 then
+                fire("Minigame", "Tap", workspace:GetServerTimeNow() - epoch)
+            end
+        end
+    end)
+end
+
+---------------------------------------------------------------- chores
+
+local Chore = { Cool = {} }
+
+setmetatable(Chore.Cool, { __mode = "k" })
+local function cool(m, key, t)
+    local per = Chore.Cool[m]
+    if not per then
+        per = {}
+        Chore.Cool[m] = per
+    end
+    if per[key] and os.clock() - per[key] < t then
+        return false
+    end
+    per[key] = os.clock()
+    return true
+end
+
+local function pickOpt(opts, wanted)
+    for _, w in ipairs(wanted) do
+        for _, o in ipairs(type(opts) == "table" and opts or {}) do
+            if type(o) == "table" then
+                for _, key in ipairs({ "TrashCommand", "LaundryCommand", "DirtyLaundryCommand", "IroningCommand",
+                    "VacuumCommand", "HomeMopCommand", "ApplianceCommand", "PuddleCommand", "CookingCommand" }) do
+                    if o[key] == w then
+                        return o
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function doChore(m, opt, why)
+    Stat.Status = why
+    near(m, why)
+    if Furn.send(m, opt) then
+        Stat.Chores += 1
+        task.wait(gap(blatant() and 0.4 or rand(0.9, 1.8)))
+        local t = os.clock()
+        while alive and simBusy() and Body.mine("Life") and os.clock() - t < 60 do
+            task.wait(0.25)
+        end
+        return true
+    end
+    return false
+end
+
+local function puddleOpt(m, cmds)
+    local it = item(m)
+    for _, o in ipairs(it and it.SimInteractions or {}) do
+        for _, c in ipairs(cmds) do
+            if o.PuddleCommand == c then
+                return o
+            end
+        end
+    end
+    return nil
+end
+
+local CHORES = {
+    { key = "AutoTrash", why = "Emptying the trash", run = function(m)
+        if not (M.TrashMenu and menu(M.TrashMenu, "Find", m) == m) or m:GetAttribute("TrashBusy") then
+            return nil
+        end
+        return pickOpt(menu(M.TrashMenu, "Options", m, LP), { "Empty" })
+    end },
+    { key = "AutoLaundry", why = "Doing the laundry", run = function(m)
+        if M.DirtyLaundryMenu and menu(M.DirtyLaundryMenu, "Find", m) == m then
+            return pickOpt(menu(M.DirtyLaundryMenu, "Options", m, LP), { "Deposit", "PickUp" })
+        end
+        if M.LaundryMenu and menu(M.LaundryMenu, "Find", m) == m then
+            local stage = m:GetAttribute("LaundryStage") or "Empty"
+            if stage == "Empty" then
+                return nil
+            end
+            return pickOpt(menu(M.LaundryMenu, "Options", m), { "Remove", "Wash" })
+        end
+        return nil
+    end },
+    { key = "AutoIron", why = "Ironing", run = function(m)
+        if not (M.IroningMenu and menu(M.IroningMenu, "Find", m) == m) then
+            return nil
+        end
+        local stage = m:GetAttribute("IroningStage") or "Ready"
+        if stage == "Stored" then
+            return pickOpt(menu(M.IroningMenu, "Options", m), { "Unfold" })
+        end
+        if stage ~= "Ready" then
+            return nil
+        end
+        return pickOpt(menu(M.IroningMenu, "Options", m, "Garments"), { "Iron" })
+    end },
+    { key = "AutoVacuum", why = "Vacuuming", run = function(m)
+        return puddleOpt(m, { "VacuumSoil" })
+    end },
+    { key = "AutoMop", why = "Mopping", run = function(m)
+        return puddleOpt(m, { "Clean", "MopSoil" })
+    end },
+    { key = "AutoMess", why = "Cleaning up", run = function(m)
+        return puddleOpt(m, { "TidyLaundry", "StandPlant", "ScrubDoodle" })
+    end },
+    { key = "AutoDishes", why = "Doing the dishes", run = function(m)
+        if m:GetAttribute("CookingKind") == "Dish" and m:GetAttribute("DishDirty") then
+            local dw = menu(M.ApplianceMenu, "DishOption", m)
+            if type(dw) == "table" then
+                return dw
+            end
+            return { CookingCommand = "WashDish" }
+        end
+        if M.ApplianceConfig and m:GetAttribute("ItemId") == M.ApplianceConfig.Dishwasher then
+            if num(m:GetAttribute("DishwasherLoad")) > 0 and not m:GetAttribute("DishwasherRunning") then
+                return pickOpt(menu(M.ApplianceMenu, "Menu", m), { "Run" })
+            end
+        end
+        return nil
+    end },
+    { key = "AutoRobot", why = "Starting the robot vacuum", noBody = true, run = function(m)
+        if not (M.ApplianceConfig and m:GetAttribute("ItemId") == M.ApplianceConfig.Robot) then
+            return nil
+        end
+        local st = m:GetAttribute("RobotVacuumState")
+        if (st == nil or st == "Docked") and cool(m, "robot", 600) then
+            return pickOpt(menu(M.ApplianceMenu, "Menu", m), { "RobotStart" })
+        end
+        return nil
+    end },
+}
+
+function Life.chores()
+    local any = false
+    for _, c in ipairs(CHORES) do
+        if S[c.key] then
+            any = true
+            break
+        end
+    end
+    if not any then
+        return false
+    end
+    local r = root()
+    for _, c in ipairs(CHORES) do
+        if S[c.key] then
+            for _, m in ipairs(Furn.scan()) do
+                if m.Parent and freeFor(m) and (not r or distTo(m) < 300) then
+                    local ok, opt = pcall(c.run, m)
+                    if ok and type(opt) == "table" and cool(m, c.key, c.noBody and 0 or 4) then
+                        if c.noBody then
+                            Furn.send(m, opt)
+                        else
+                            doChore(m, opt, c.why)
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+---------------------------------------------------------------- small fixes that don't need the body
+
+local Fix = { RainAt = 0 }
+function Fix.tick()
+    if S.AutoWake and LP:GetAttribute("SimFainted") and due("wake", 3) then
+        fire("Self", "WakeUp")
+    end
+    local c = char()
+    if S.AutoWarm and LP:GetAttribute("BodyFrozen") and c and not c:GetAttribute("ColdThawAt") and due("warm", 3) then
+        fire("BodyTemp", "Unfreeze")
+    end
+    if S.AutoUmbrella and c then
+        local wet = CollectionService:HasTag(c, "InRain")
+        local open = c:GetAttribute("Umbrella") == "Open"
+        if wet then
+            Fix.RainAt = os.clock()
+        end
+        if wet and not open and due("umb", 3) then
+            fire("Umbrella", "Toggle")
+        elseif not wet and open and os.clock() - Fix.RainAt > 6 and due("umb", 3) then
+            fire("Umbrella", "Toggle")
+        end
+    end
+end
+
+-- one step of Life: the first thing that wants the body gets it
+local SKILLS = {
+    { key = "AutoRead", fn = Skill.read }, { key = "AutoWorkout", fn = Skill.workout }, { key = "AutoMusic", fn = Skill.music },
+    { key = "AutoComputer", fn = Skill.computer },
+}
+
+function Life.step()
+    if Life.needs() then
+        return true
+    end
+    if Life.baby and Life.baby() then
+        return true
+    end
+    if Life.cook() then
+        return true
+    end
+    if Life.chores() then
+        return true
+    end
+    if Life.garden and Life.garden() then
+        return true
+    end
+    -- painting keeps going for the coins even at level 10
+    if (S.AutoPaint or S.AutoSellPaint) and Skill.paint() then
+        return true
+    end
+    -- the switched on skills take turns, one session each
+    for _ = 1, #SKILLS do
+        Life.Turn = (Life.Turn or 0) % #SKILLS + 1
+        local s = SKILLS[Life.Turn]
+        if S[s.key] and s.fn() then
+            return true
+        end
+    end
+    if Life.talk and Life.talk() then
+        return true
+    end
+    if Life.missions and Life.missions() then
+        return true
+    end
+    return false
+end
+
+function Life.wanted()
+    return S.AutoNeeds or S.AutoCook or S.AutoPaint or S.AutoSellPaint or S.AutoRead or S.AutoWorkout or S.AutoMusic
+        or S.AutoComputer or S.AutoTrash or S.AutoLaundry or S.AutoIron or S.AutoVacuum or S.AutoMop or S.AutoMess
+        or S.AutoDishes or S.AutoRobot or S.AutoTill or S.AutoPlant or S.AutoWater or S.AutoHarvest or S.AutoSellHarvest
+        or S.AutoBaby or S.AutoBabyPlay or S.AutoTeach or S.AutoStory or S.AutoPotty or S.AutoTalk or S.AutoMissions
+end
+---------------------------------------------------------------- jobs: fishing, hospital, clock in / out, garden
+
+local Jobs = { List = {}, Shift = nil }
+
+function Jobs.refresh()
+    local res = job("GetJobs")
+    if res.Ok ~= false and type(res.Jobs) == "table" then
+        Jobs.List = res.Jobs
+    end
+    return Jobs.List
+end
+
+local function onShift(id)
+    local s = LP:GetAttribute("JobShift")
+    if id then
+        return s == id
+    end
+    return s ~= nil and s ~= ""
+end
+
+-- walks (or uses the game's own work teleport in Teleport mode) and clocks in
+function Jobs.goWork(id, clock)
+    if onShift(id) then
+        return true
+    end
+    if onShift() then
+        job("ClockOut")
+        task.wait(gap(1))
+    end
+    local teleport = S.MoveBy == "Teleport"
+    local res = job(teleport and "TeleportToWork" or "GoToWork", id)
+    if res.Ok == false then
+        if teleport then
+            res = job("GoToWork", id)
+        end
+        if res.Ok == false then
+            note("Go To Work", tostring(res.Message or "That workplace isn't open yet."), "Warning")
+            return false
+        end
+    end
+    local target = posOf(res.Target)
+    if target then
+        task.wait(teleport and 1.2 or 0)
+        local prev = Body.Owner
+        Body.take("Travel")
+        Move.to(target, 10, 180, "Going to " .. tostring(res.PlaceName or id))
+        Body.free("Travel")
+        -- the hospital shift goes on with the body it had
+        if prev == "Hospital" and S.AutoHospital then
+            Body.take("Hospital")
+        end
+    end
+    if clock ~= false then
+        local c = job("ClockIn", id)
+        if c.Ok == false then
+            note("Clock In", tostring(c.Message or "Couldn't clock in here."), "Warning")
+            return false
+        end
+        note("Clock In", "Clocked in at " .. tostring(res.PlaceName or id) .. ".", "Success")
+    end
+    return true
+end
+
+---------------------------------------------------------------- fishing
+
+local Fish = { State = "Off", Spot = nil, At = 0, Bite = false, Rod = nil, Data = nil }
+
+onEvent("FishEvent", function(kind, a)
+    Fish.At = os.clock()
+    if kind == "Started" then
+        Fish.State = "Idle"
+    elseif kind == "Bobber" then
+        Fish.State = "Cast"
+    elseif kind == "Bite" then
+        Fish.State = "Bite"
+    elseif kind == "Missed" then
+        Fish.State = "Wait"
+    elseif kind == "Fight" then
+        Fish.State = "Fight"
+        Fish.FightAt = os.clock()
+    elseif kind == "Caught" then
+        Fish.State = "Land"
+        Stat.Fish += 1
+        if type(a) == "table" and a.Id then
+            Fish.Last = tostring(a.Id)
+        end
+    elseif kind == "Lost" then
+        Fish.State = "Land"
+    elseif kind == "Stopped" then
+        Fish.State = "Off"
+    end
+end)
+
+function Fish.spots()
+    local list = {}
+    local ok, tagged = pcall(CollectionService.GetTagged, CollectionService, "FishingSpot")
+    for _, p in ipairs(ok and tagged or {}) do
+        if p:IsA("BasePart") then
+            list[#list + 1] = p
+        end
+    end
+    return list
+end
+
+function Fish.pick()
+    local spots = Fish.spots()
+    if #spots == 0 then
+        return nil
+    end
+    if S.FishSpot == "Random" then
+        return spots[math.random(#spots)]
+    end
+    local best, bd = nil, math.huge
+    for _, p in ipairs(spots) do
+        local d = distTo(p)
+        if d < bd then
+            best, bd = p, d
+        end
+    end
+    return best
+end
+
+function Fish.data()
+    local res = ask("FishAsk", "Data")
+    if type(res) == "table" and type(res.Data) == "table" then
+        Fish.Data = res.Data
+    end
+    return Fish.Data
+end
+
+-- the game's own fight minigame ends with a lost fish after about 2 seconds without input, so while Auto Fish
+-- runs the script reports the fight itself; with Perfect Catch on and you fishing yourself, the result becomes a
+-- catch (never sooner than 6 seconds, the shortest a perfect fight takes)
+Wrap.set(M.FishUI, "Fight", function(old)
+    return function(data, progress, done, ...)
+        if alive and S.AutoFish and Body.mine("Fish") then
+            return nil
+        end
+        if alive and S.PerfectCatch and type(done) == "function" then
+            local t0 = os.clock()
+            return old(data, progress, function(caught, perfect, share)
+                local good = blatant() or math.random() < 0.7
+                task.delay(math.max(0, 6.05 - (os.clock() - t0)), done, true, good or perfect, good and 1 or math.max(num(share), 0.75))
+                if good then
+                    Stat.Perfect += 1
+                end
+            end, ...)
+        end
+        return old(data, progress, done, ...)
+    end
+end)
+
+local function rods()
+    return M.FishConfig and M.FishConfig.Rods or {}
+end
+
+-- buys the best rod you can afford, then equips it (walks to the pier vendor if the server wants you there)
+function Fish.buyBest()
+    local d = Fish.data()
+    if not d then
+        return
+    end
+    local owned = type(d.Owned) == "table" and d.Owned or {}
+    local bal = num(d.Balance, coins())
+    local best = nil
+    for _, r in ipairs(rods()) do
+        if not owned[r.Id] and num(r.Price) <= bal and (not best or num(r.Price) > num(best.Price)) then
+            best = r
+        end
+    end
+    if not best then
+        return
+    end
+    local res = ask("FishAsk", "Buy", best.Id)
+    if not (type(res) == "table" and res.Ok) then
+        local vendor = workspace:FindFirstChild("ShopNPCs") and workspace.ShopNPCs:FindFirstChild("PierFisherman")
+        if vendor and Body.take("Fish") then
+            Move.to(vendor, 8, 90, "Going to the rod shop")
+            res = ask("FishAsk", "Buy", best.Id)
+        end
+    end
+    if type(res) == "table" and res.Ok then
+        note("Auto Buy Best Rod", "Bought the " .. tostring(best.Name) .. ".", "Success")
+        ask("FishAsk", "Equip", best.Id)
+        Fish.data()
+    end
+end
+
+-- Equip Rod: "Best Owned" or a rod by name
+function Fish.equip()
+    local d = Fish.data()
+    if not d then
+        return
+    end
+    local owned = type(d.Owned) == "table" and d.Owned or {}
+    local want = nil
+    for _, r in ipairs(rods()) do
+        if owned[r.Id] or num(r.Price) == 0 then
+            if S.EquipRod == "Best Owned" then
+                if not want or num(r.Price) > num(want.Price) then
+                    want = r
+                end
+            elseif r.Name == S.EquipRod or r.Id == S.EquipRod then
+                want = r
+            end
+        end
+    end
+    if want and d.Rod ~= want.Id then
+        ask("FishAsk", "Equip", want.Id)
+        Fish.data()
+    end
+end
+
+local function cast()
+    local power = blatant() and 1 or (math.random() < 0.55 and rand(0.92, 0.99) or rand(0.6, 0.91))
+    task.wait(gap(blatant() and 0.1 or rand(0.6, 1.3)))
+    Fish.State = "Casting"
+    Fish.CastAt = os.clock()
+    fire("FishEvent", "Cast", power)
+end
+
+-- one Auto Fish session: goes to a spot, starts fishing, then casts / hooks / reports catches until it's switched off
+function Fish.run()
+    local spot = Fish.pick()
+    if not spot then
+        noteOnce("nospot", "Auto Fish", "No fishing spot found on this map.", "Warning")
+        return
+    end
+    if S.AutoRod then
+        Fish.buyBest()
+    end
+    Fish.equip()
+    local stand = spot.Position - spot.CFrame.LookVector * 1.5
+    if not Move.to(stand, 1.5, 120, "Going to the water") then
+        return
+    end
+    local r = root()
+    if r then
+        local look = spot.CFrame.LookVector
+        r.CFrame = CFrame.lookAt(r.Position, r.Position + Vector3.new(look.X, 0, look.Z))
+    end
+    Fish.State = "Starting"
+    local shift = S.FishShift and not onShift()
+    fire("FishEvent", "Start", spot, shift)
+    local t = os.clock()
+    while alive and Fish.State == "Starting" and os.clock() - t < 6 do
+        task.wait(0.1)
+    end
+    if Fish.State == "Starting" then
+        Fish.State = "Off"
+        return
+    end
+    Stat.Status = "Fishing"
+    while alive and S.AutoFish and Body.mine("Fish") and Fish.State ~= "Off" do
+        local st = Fish.State
+        if st == "Idle" then
+            cast()
+        elseif st == "Bite" then
+            Fish.State = "Hooking"
+            task.wait(gap(blatant() and 0 or rand(0.25, 0.6)))
+            fire("FishEvent", "Hook")
+        elseif st == "Fight" then
+            local perfect = S.PerfectCatch and (blatant() or math.random() < 0.7)
+            local dur = blatant() and 6.05 or (perfect and rand(6.2, 8) or rand(7, 10))
+            local left = dur - (os.clock() - (Fish.FightAt or os.clock()))
+            if left > 0 then
+                task.wait(left)
+            end
+            if Fish.State == "Fight" then
+                Fish.State = "Result"
+                fire("FishEvent", "Result", { Caught = true, Perfect = perfect, Share = perfect and 1 or rand(0.72, 0.92) })
+                if perfect then
+                    Stat.Perfect += 1
+                end
+            end
+        elseif st == "Land" then
+            task.wait(gap(blatant() and 0.9 or rand(1.6, 2.6)))
+            if Fish.State == "Land" then
+                Fish.State = "Idle"
+            end
+        elseif (st == "Casting" or st == "Cast" or st == "Wait" or st == "Hooking" or st == "Result") and os.clock() - Fish.At > 20 then
+            -- nothing heard for a while: reel in and try again
+            fire("FishEvent", "Reel")
+            task.wait(1)
+            Fish.State = "Idle"
+            Fish.At = os.clock()
+        end
+        task.wait(0.05)
+    end
+    if Fish.State ~= "Off" then
+        fire("FishEvent", "Stop")
+        Fish.State = "Off"
+    end
+end
+
+---------------------------------------------------------------- hospital
+
+local Hosp = { Ward = nil, Session = nil, Sent = {} }
+
+local function hcfg()
+    return M.HospitalConfig or { JobId = "Hospital" }
+end
+
+local function patients()
+    local st = ReplicatedStorage:FindFirstChild("HospitalSystem")
+    st = st and st:FindFirstChild("State")
+    st = st and st:FindFirstChild("Patients")
+    return st and st:GetChildren() or {}
+end
+
+local function onHospShift()
+    return LP:GetAttribute("JobShift") == (hcfg().JobId or "Hospital") and LP:GetAttribute("HospitalRoom") ~= nil
+end
+
+-- Perfect Treatment: the treatment minigame answers with your score
+onEvent("Hospital", function(data)
+    if type(data) ~= "table" then
+        return
+    end
+    if data.T == "Ward" then
+        Hosp.Ward = data
+    elseif data.T == "Game" and S.PerfectTreat then
+        local session = data.Session
+        Hosp.Session = session
+        task.spawn(function()
+            task.wait(blatant() and rand(2.4, 3.2) or rand(7, 12))
+            if alive and S.PerfectTreat and Hosp.Session == session then
+                local score = blatant() and 1 or math.clamp(S.TreatScore / 100 + rand(-0.04, 0.04), 0, 1)
+                fire("Hospital", { T = "Result", Session = session, Score = score })
+                Hosp.Session = nil
+                Stat.Patients += 1
+            end
+        end)
+    elseif data.T == "Closed" then
+        Hosp.Session = nil
+    end
+end)
+
+local function bedById(id)
+    for _, b in ipairs(Hosp.Ward and Hosp.Ward.Beds or {}) do
+        if b.Id == id then
+            return b
+        end
+    end
+    return nil
+end
+
+local function takenBy(bed)
+    for _, p in ipairs(patients()) do
+        local st = p:GetAttribute("Stage")
+        if p:GetAttribute("Bed") == bed.Id and st ~= "Leaving" and st ~= "Discharged" then
+            return p
+        end
+    end
+    return nil
+end
+
+local function wardBell()
+    local live = workspace:FindFirstChild("HospitalRoomsLive")
+    for _, room in ipairs(live and live:GetChildren() or {}) do
+        if room:GetAttribute("Owner") == LP.UserId then
+            local bell = room:FindFirstChild("WardBell", true)
+            return bell and bell:FindFirstChildWhichIsA("ProximityPrompt", true) or nil
+        end
+    end
+    return nil
+end
+
+local function press(prompt)
+    if Env.prompt then
+        pcall(fireproximityprompt, prompt)
+        return
+    end
+    pcall(function()
+        prompt:InputHoldBegin()
+        task.wait((prompt.HoldDuration or 0) + 0.15)
+        prompt:InputHoldEnd()
+    end)
+end
+
+-- one hospital step: checkout, treat, call, or ring the bell to open the ward
+function Hosp.step()
+    local mine = {}
+    for _, p in ipairs(patients()) do
+        if p:GetAttribute("Owner") == LP.UserId then
+            mine[#mine + 1] = p
+        end
+    end
+    -- 1. send every waiting patient to a free bed of the right kind
+    for _, p in ipairs(mine) do
+        if p:GetAttribute("Stage") == "Waiting" and p:GetAttribute("Need") == "Station" then
+            local want = p:GetAttribute("Station")
+            for _, bed in ipairs(Hosp.Ward and Hosp.Ward.Beds or {}) do
+                local justSent = Hosp.Sent[bed.Id] and os.clock() - Hosp.Sent[bed.Id] < 4
+                if ((bed.Lie and "Lie" or "Sit") == want) and not takenBy(bed) and not justSent then
+                    fire("Hospital", { T = "Call", Patient = tonumber(p.Name), Bed = bed.Id })
+                    Hosp.Sent[bed.Id] = os.clock()
+                    task.wait(gap(blatant() and 0.3 or rand(0.8, 1.5)))
+                    break
+                end
+            end
+        end
+    end
+    -- 2. checkout at the desk
+    for _, p in ipairs(mine) do
+        if p:GetAttribute("Need") == "Checkout" and Hosp.Ward and Hosp.Ward.DeskStaff then
+            Move.to(Hosp.Ward.DeskStaff, 3, 60, "Checking a patient out")
+            task.wait(gap(blatant() and 0.3 or 0.8))
+            fire("Hospital", { T = "Checkout" })
+            task.wait(gap(1))
+            return true
+        end
+    end
+    -- 3. treat a patient who is ready in bed
+    for _, p in ipairs(mine) do
+        if p:GetAttribute("Stage") == "Ready" then
+            local bed = bedById(p:GetAttribute("Bed"))
+            if bed and bed.Doctor then
+                Move.to(bed.Doctor, 2.5, 60, "Treating a patient")
+                fire("Hospital", { T = "Treat", Patient = tonumber(p.Name) })
+                local t = os.clock()
+                task.wait(1)
+                while alive and p.Parent and (p:GetAttribute("Stage") == "InCare" or Hosp.Session) and os.clock() - t < 40 do
+                    task.wait(0.2)
+                end
+                return true
+            end
+        end
+    end
+    -- 4. nobody here and the ward is shut: ring the bell
+    if #mine == 0 and not LP:GetAttribute("HospitalWardOpen") and due("bell", 6) then
+        local bell = wardBell()
+        if bell then
+            local part = bell.Parent
+            Move.to(part, 5, 60, "Opening the ward")
+            press(bell)
+            return true
+        end
+    end
+    return false
+end
+
+-- Auto Hospital Shift: clocks in at the hospital, then runs the ward
+function Hosp.run()
+    if not onHospShift() then
+        Hosp.Ward = nil
+        if not Jobs.goWork(hcfg().JobId or "Hospital") then
+            task.wait(10)
+            return
+        end
+        local t = os.clock()
+        while alive and not onHospShift() and os.clock() - t < 10 do
+            task.wait(0.2)
+        end
+    end
+    if onHospShift() and not Hosp.Ward then
+        -- the ward layout only comes when a shift starts, so it clocks out and back in to get it
+        local t = os.clock()
+        while alive and not Hosp.Ward and os.clock() - t < 4 do
+            task.wait(0.2)
+        end
+        if not Hosp.Ward then
+            job("ClockOut")
+            task.wait(1.5)
+            job("ClockIn", hcfg().JobId or "Hospital")
+            t = os.clock()
+            while alive and not Hosp.Ward and os.clock() - t < 6 do
+                task.wait(0.2)
+            end
+            if not Hosp.Ward then
+                noteOnce("noward", "Auto Hospital Shift", "The ward didn't load. Clock out and in by hand once.", "Warning")
+                task.wait(15)
+                return
+            end
+        end
+    end
+    Stat.Status = "Hospital shift"
+    while alive and S.AutoHospital and Body.mine("Hospital") and onHospShift() do
+        if not Hosp.step() then
+            task.wait(0.4)
+        end
+        task.wait(gap(0.05))
+    end
+end
+
+---------------------------------------------------------------- garden
+
+
+
+local function beds()
+    local cfg = M.GardenConfig
+    local list = {}
+    if not cfg then
+        return list
+    end
+    for _, m in ipairs(Furn.scan()) do
+        local id = m:GetAttribute("ItemId")
+        if cfg.Beds and cfg.Beds[id] and (m:GetAttribute("OwnerUserId") == nil or m:GetAttribute("OwnerUserId") == LP.UserId) then
+            list[#list + 1] = m
+        end
+    end
+    return list
+end
+
+local function decode(raw)
+    local cfg = M.GardenConfig
+    if raw == nil then
+        return nil
+    end
+    local ok, v = call(cfg and cfg.Decode, raw)
+    return ok and v or nil
+end
+
+local function gardenDo(bedM, cmd, plot, extra)
+    near(bedM, "Gardening")
+    if extra then
+        fire("Garden", cmd, bedM, extra)
+    else
+        fire("Garden", cmd, bedM, plot)
+    end
+    task.wait(gap(blatant() and 0.35 or rand(0.9, 1.6)))
+    local t = os.clock()
+    while alive and simBusy() and Body.mine("Life") and os.clock() - t < 30 do
+        task.wait(0.2)
+    end
+end
+
+local function cropFor(tree)
+    local crops = M.GardenConfig and M.GardenConfig.Crops or {}
+    local want = crops[S.Crop]
+    if want and (want.Tree == true) == tree then
+        return S.Crop
+    end
+    for id, c in pairs(crops) do
+        if (c.Tree == true) == tree then
+            return id
+        end
+    end
+    return nil
+end
+
+function Life.garden()
+    if not (S.AutoTill or S.AutoPlant or S.AutoWater or S.AutoHarvest or S.AutoSellHarvest) then
+        return false
+    end
+    local cfg = M.GardenConfig
+    if not cfg then
+        return false
+    end
+    for _, b in ipairs(beds()) do
+        local def = cfg.Beds[b:GetAttribute("ItemId")]
+        for plot = 1, num(def.Plots, 4) do
+            local raw = b:GetAttribute("GardenPlot" .. plot)
+            local st = decode(raw)
+            if not st then
+                if def.Tree and S.AutoPlant then
+                    local crop = cropFor(true)
+                    if crop then
+                        gardenDo(b, "Plant", plot, { Plot = plot, Crop = crop })
+                        return true
+                    end
+                elseif not def.Tree and S.AutoTill then
+                    gardenDo(b, "Till", plot)
+                    return true
+                end
+            elseif not st.Crop then
+                if S.AutoPlant then
+                    local crop = cropFor(def.Tree == true)
+                    local c = crop and cfg.Crops[crop]
+                    if crop and num(c and (c.Seed or c.Price)) <= coins() then
+                        gardenDo(b, "Plant", plot, { Plot = plot, Crop = crop })
+                        Stat.Status = "Planting " .. crop
+                        return true
+                    end
+                end
+            elseif st.Flag == "R" and S.AutoHarvest then
+                gardenDo(b, "Harvest", plot)
+                Stat.Harvests += 1
+                return true
+            elseif st.Flag == "D" and S.AutoWater then
+                gardenDo(b, "Water", plot)
+                return true
+            end
+        end
+    end
+    if S.AutoSellHarvest and num(LP:GetAttribute("GardenBasket")) > 0 then
+        for _, m in ipairs(Furn.scan()) do
+            if cfg.SellAt and cfg.SellAt[m:GetAttribute("ItemId")] then
+                local coinsIn = num(LP:GetAttribute("GardenBasketCoins"))
+                gardenDo(m, "Sell", nil)
+                note("Auto Sell Harvest", "Sold the basket for " .. short(coinsIn) .. " coins.", "Success")
+                return true
+            end
+        end
+        if due("sellall", 30) then
+            fire("Garden", "SellAll")
+        end
+    end
+    return false
+end
+---------------------------------------------------------------- town: talking, horoscope, baby, pets, snowball fight
+
+local TALK_FRIENDLY = { "Chat", "Joke", "Compliment", "Hobbies", "HowAreYou", "Town", "HighFive" }
+local TALK_ALL = { "Chat", "Joke", "Compliment", "Hobbies", "HowAreYou", "Town", "Tease", "Brag", "Argue", "HighFive" }
+
+local Talk = { Said = setmetatable({}, { __mode = "k" }) }
+
+local function residents()
+    local list = {}
+    local tag = M.ResidentMenu and M.ResidentMenu.Tag or "RoburbiaResident"
+    local ok, tagged = pcall(CollectionService.GetTagged, CollectionService, tag)
+    for _, m in ipairs(ok and tagged or {}) do
+        if m:IsA("Model") and m.Parent then
+            list[#list + 1] = m
+        end
+    end
+    if #list == 0 then
+        local f = workspace:FindFirstChild("Residents")
+        for _, m in ipairs(f and f:GetChildren() or {}) do
+            if m:IsA("Model") then
+                list[#list + 1] = m
+            end
+        end
+    end
+    return list
+end
+
+local function friendship(m)
+    local ok, v = call(M.ResidentMenu and M.ResidentMenu.Friendship, m)
+    return ok and num(v) or 0
+end
+
+-- the topic that still gives full Charisma XP for this resident (the game cuts repeats inside 45 s)
+local function nextTopic(m)
+    local said = Talk.Said[m] or {}
+    Talk.Said[m] = said
+    if not said.Hello or os.clock() - said.Hello > 45 then
+        return "Hello"
+    end
+    for _, t in ipairs(S.FriendlyOnly and TALK_FRIENDLY or TALK_ALL) do
+        if (t ~= "HighFive" or friendship(m) >= 60) and (not said[t] or os.clock() - said[t] > 45) then
+            return t
+        end
+    end
+    return nil
+end
+
+function Life.talk()
+    if not S.AutoTalk or (S.StopAtMax and skillLevel("Charisma") >= 10) then
+        return false
+    end
+    local best, topic, bd = nil, nil, S.TalkRange
+    for _, m in ipairs(residents()) do
+        local d = distTo(m)
+        if d <= bd then
+            local t = nextTopic(m)
+            if t then
+                best, topic, bd = m, t, d
+            end
+        end
+    end
+    if not best then
+        return false
+    end
+    if distTo(best) > 6 then
+        Move.to(best, 5, 40, "Walking to a resident")
+    end
+    if not Body.mine("Life") then
+        return true
+    end
+    Stat.Status = "Talking"
+    call(M.ResidentMenu and M.ResidentMenu.Send, best, { ResidentCommand = topic })
+    if not M.ResidentMenu then
+        fire("Talk", best, topic)
+    end
+    Talk.Said[best][topic] = os.clock()
+    Stat.Talks += 1
+    task.wait(gap(blatant() and 1.2 or rand(2.5, 4)))
+    local t = os.clock()
+    while alive and simBusy() and Body.mine("Life") and os.clock() - t < 15 do
+        task.wait(0.2)
+    end
+    return true
+end
+
+-- Daily Horoscope: turns today's card for the skill XP bonus
+function Talk.horoscope()
+    local res = ask("Horoscope", "Get")
+    if type(res) ~= "table" or not res.Sign or res.Turned then
+        return
+    end
+    local r2 = ask("Horoscope", "Turn")
+    if type(r2) == "table" and r2.Reading then
+        note("Daily Horoscope", "Today's card: +10% " .. tostring(r2.Skill or res.Skill or "skill") .. " XP.", "Success")
+    end
+end
+
+---------------------------------------------------------------- baby
+
+local Baby = { Last = {} }
+
+local BABY_NEEDS = { Hunger = "Feed", Sleep = "Nap", Hygiene = "Change", Attention = "Cuddle" }
+
+local function babyModel(id)
+    local f = workspace:FindFirstChild("BabyWorld")
+    for _, m in ipairs(f and f:GetChildren() or {}) do
+        if tostring(m:GetAttribute("BabyId")) == tostring(id) then
+            return m
+        end
+    end
+    return nil
+end
+
+-- every option the baby's own menu offers, pages included
+local function babyOptions(m)
+    local out = {}
+    local function add(list)
+        for _, o in ipairs(type(list) == "table" and list or {}) do
+            if type(o) == "table" then
+                out[#out + 1] = o
+            end
+        end
+    end
+    local top = menu(M.BabyMenu, "Options", m)
+    add(top)
+    add(menu(M.BabyMenu, "Topics", m))
+    for _, o in ipairs(out) do
+        if o.BabyPage and o.BabyPage ~= "Root" then
+            add(menu(M.BabyMenu, "Page", m, o.BabyPage))
+        end
+    end
+    return out
+end
+
+-- sends a care command the way the baby menu does (with its target). a command the menu doesn't offer right now
+-- (the potty is empty, the baby can't learn yet) is skipped; only when the menu can't be read at all do the
+-- need commands go straight to the server
+local function babyDo(baby, cmd, isNeed)
+    local key = tostring(baby.Id) .. cmd
+    local cd = M.BabyConfig and M.BabyConfig.Care and M.BabyConfig.Care[cmd] and num(M.BabyConfig.Care[cmd].Cooldown, 20) or 20
+    if Baby.Last[key] and os.clock() - Baby.Last[key] < cd + 1 then
+        return false
+    end
+    local m = babyModel(baby.Id)
+    local opts = m and babyOptions(m) or {}
+    local pick = nil
+    for _, o in ipairs(opts) do
+        if o.BabyCommand == cmd then
+            pick = o
+            break
+        end
+    end
+    if not pick and (#opts > 0 or not isNeed) then
+        return false
+    end
+    if m and distTo(m) > 8 then
+        Move.to(m, 6, 40, "Going to the baby")
+    end
+    local sent
+    if pick then
+        sent = (call(M.BabyMenu.Send, m, pick))
+    else
+        sent = fire("BabyWorld", cmd, baby.Id, nil)
+    end
+    Baby.Last[key] = os.clock()
+    Stat.Status = "Baby: " .. cmd
+    task.wait(gap(blatant() and 0.5 or rand(1.2, 2.2)))
+    return sent
+end
+
+function Life.baby()
+    if not (S.AutoBaby or S.AutoBabyPlay or S.AutoTeach or S.AutoStory or S.AutoPotty) then
+        return false
+    end
+    local list = jsonAttr(LP, "BabyState")
+    if type(list) ~= "table" then
+        return false
+    end
+    for _, b in ipairs(list) do
+        local needs = type(b.Needs) == "table" and b.Needs or {}
+        if S.AutoBaby then
+            local worst, wv = nil, S.BabyUnder
+            for n, cmd in pairs(BABY_NEEDS) do
+                local v = num(needs[n], 100)
+                if v < wv then
+                    worst, wv = cmd, v
+                end
+            end
+            if worst and babyDo(b, worst, true) then
+                return true
+            end
+        end
+        if S.AutoPotty and babyDo(b, "EmptyPotty") then
+            return true
+        end
+        if S.AutoBabyPlay and num(needs.Attention, 100) < 90 and babyDo(b, "Play") then
+            return true
+        end
+        if S.AutoTeach and babyDo(b, "Teach") then
+            return true
+        end
+        if S.AutoStory and num(needs.Sleep, 100) < 60 and babyDo(b, "Story") then
+            return true
+        end
+    end
+    return false
+end
+
+---------------------------------------------------------------- pets
+
+local Pet = { Last = {} }
+
+local function myPets()
+    local sys = ReplicatedStorage:FindFirstChild("PetSystem")
+    local live = sys and sys:FindFirstChild("Live")
+    local list = {}
+    for _, c in ipairs(live and live:GetChildren() or {}) do
+        if c:GetAttribute("OwnerUserId") == LP.UserId then
+            list[#list + 1] = c
+        end
+    end
+    return list
+end
+
+local function petModel(cfg)
+    local f = workspace:FindFirstChild("Pets_Local")
+    for _, m in ipairs(f and f:GetChildren() or {}) do
+        if m:GetAttribute("Key") == cfg.Name then
+            return m
+        end
+    end
+    return nil
+end
+
+local PET_CARE = { hunger = "Feed", thirst = "Water", dirty = "Bath", sleep = "Bed", bladder = "Potty", bored = "Play", love = "Stroke" }
+
+-- Full Pet Needs: reports every need full (Legit reports 85-95%)
+function Pet.fill()
+    local keys = M.PetConfig and M.PetConfig.Needs or { "hunger", "thirst", "bladder", "sleep", "bored", "love", "dirty", "sore", "chew" }
+    for _, cfg in ipairs(myPets()) do
+        local t = {}
+        for _, k in ipairs(keys) do
+            t[k] = blatant() and 0 or rand(0.05, 0.15)
+        end
+        fire("PetCommand", "Needs", cfg:GetAttribute("PetId"), t, 0)
+    end
+end
+
+-- Auto Pet Care: the puppy's own care actions for whatever need is low
+function Pet.care()
+    local chosen = M.PetMenu and M.PetMenu.Chosen
+    if not chosen then
+        return
+    end
+    for _, cfg in ipairs(myPets()) do
+        local m = petModel(cfg)
+        local data = jsonAttr(cfg, "Needs")
+        local needs = type(data) == "table" and (type(data.Needs) == "table" and data.Needs or data) or {}
+        if m then
+            local worst, wv = nil, 0.4
+            for k, cmd in pairs(PET_CARE) do
+                local v = num(needs[k])
+                if v > wv and (not Pet.Last[cmd] or os.clock() - Pet.Last[cmd] > 45) then
+                    worst, wv = cmd, v
+                end
+            end
+            if not worst and (not Pet.Last.Stroke or os.clock() - Pet.Last.Stroke > 120) then
+                worst = "Stroke"
+            end
+            if worst then
+                pcall(chosen.Fire, chosen, m, worst)
+                Pet.Last[worst] = os.clock()
+            end
+        end
+    end
+end
+
+---------------------------------------------------------------- snowball fight
+
+local Snow = { Hooked = false }
+
+local function snowCfg()
+    return M.SnowConfig or { MaxRange = 60, AssistRange = 45, ScoopRange = 6, MaxAmmo = 5, Cooldown = 0.6 }
+end
+
+local function myTeam()
+    local t = LP:GetAttribute("SnowTeam")
+    return (t ~= nil and t ~= "") and t or nil
+end
+
+function Snow.inFight()
+    local sp = ReplicatedStorage:FindFirstChild("SnowPlay")
+    return myTeam() ~= nil and not (sp and sp:GetAttribute("FightPhase") == "Results")
+end
+
+-- the target to throw at: Target Priority picks between players and the game's bots
+function Snow.target()
+    local team = myTeam()
+    local r = root()
+    if not (team and r) then
+        return nil
+    end
+    local range = blatant() and num(snowCfg().MaxRange, 60) or num(snowCfg().AssistRange, 45)
+    local cands = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        local t = p:GetAttribute("SnowTeam")
+        local c = p.Character
+        local hrp = c and c:FindFirstChild("HumanoidRootPart")
+        local h = c and c:FindFirstChildOfClass("Humanoid")
+        if p ~= LP and t ~= nil and t ~= team and hrp and h and h.Health > 0 then
+            cands[#cands + 1] = { who = p, pos = hrp.Position, bot = false }
+        end
+    end
+    local ok, bots = pcall(CollectionService.GetTagged, CollectionService, "SnowFightBot")
+    for _, b in ipairs(ok and bots or {}) do
+        local t = b:GetAttribute("SnowTeam")
+        local pos = posOf(b)
+        if t ~= nil and t ~= team and pos then
+            cands[#cands + 1] = { who = b, pos = pos, bot = true }
+        end
+    end
+    local best, bs = nil, math.huge
+    for _, c in ipairs(cands) do
+        local d = (c.pos - r.Position).Magnitude
+        if d <= range then
+            local score = d
+            if S.SnowTarget == "Players First" and c.bot then
+                score += 1000
+            elseif S.SnowTarget == "Bots First" and not c.bot then
+                score += 1000
+            end
+            if score < bs then
+                best, bs = c, score
+            end
+        end
+    end
+    return best
+end
+
+local function aimAt(c)
+    return c.pos + Vector3.new(0, 1.2, 0)
+end
+
+-- Snowball Aim: your own throws go to the best target (needs hookmetamethod)
+function Snow.hook()
+    if Snow.Hooked or typeof(hookmetamethod) ~= "function" or typeof(getnamecallmethod) ~= "function" then
+        return
+    end
+    local remote = R.Snow
+    if not remote then
+        return
+    end
+    Snow.Hooked = true
+    local old
+    old = hookmetamethod(game, "__namecall", function(self, ...)
+        if self == remote and alive and S.SnowAim and getnamecallmethod() == "FireServer" then
+            local data = ...
+            if type(data) == "table" and data.T == "Throw" then
+                local c = Snow.target()
+                if c then
+                    local copy = table.clone(data)
+                    copy.Aim, copy.Target = aimAt(c), c.who
+                    return old(self, copy, select(2, ...))
+                end
+            end
+        end
+        return old(self, ...)
+    end)
+    Wrap.hook(function()
+        pcall(hookmetamethod, game, "__namecall", old)
+    end)
+end
+
+function Snow.throw()
+    local ammo = num(LP:GetAttribute("SnowAmmo"))
+    if ammo <= 0 then
+        return false
+    end
+    local c = Snow.target()
+    if not c then
+        return false
+    end
+    fire("Snow", { T = "Throw", Aim = aimAt(c), Target = c.who })
+    Stat.Throws += 1
+    return true
+end
+
+local function piles()
+    local list = {}
+    local f = workspace:FindFirstChild("SnowPlay")
+    for _, d in ipairs(f and f:GetDescendants() or {}) do
+        if (d:IsA("BasePart") or d:IsA("Model")) and num(d:GetAttribute("SnowStock")) > 0 then
+            list[#list + 1] = d
+        end
+    end
+    return list
+end
+
+-- Auto Scoop: walks to the closest pile with snow and scoops until your hands are full
+function Snow.scoop()
+    local maxAmmo = num(snowCfg().MaxAmmo, 5)
+    if num(LP:GetAttribute("SnowAmmo")) >= maxAmmo then
+        return false
+    end
+    local best, bd = nil, math.huge
+    for _, p in ipairs(piles()) do
+        local d = distTo(p)
+        if d < bd then
+            best, bd = p, d
+        end
+    end
+    if not best then
+        return false
+    end
+    if not Move.to(best, num(snowCfg().ScoopRange, 6) - 1.5, 30, "Going to a snow pile") then
+        return false
+    end
+    Stat.Status = "Scooping snow"
+    fire("Snow", { T = "Scoop", On = true })
+    local t = os.clock()
+    while alive and Snow.inFight() and num(LP:GetAttribute("SnowAmmo")) < maxAmmo and num(best:GetAttribute("SnowStock")) > 0
+        and os.clock() - t < 6 do
+        task.wait(0.1)
+    end
+    fire("Snow", { T = "Scoop", On = false })
+    return true
+end
+
+function Snow.run()
+    Stat.Status = "Snowball fight"
+    while alive and Body.mine("Snow") and Snow.inFight() and (S.AutoThrow or S.AutoScoop) do
+        local did = false
+        if S.AutoThrow and Snow.throw() then
+            did = true
+            task.wait(blatant() and num(snowCfg().Cooldown, 0.6) + 0.05 or rand(1.2, 2))
+        end
+        if not did and S.AutoScoop and num(LP:GetAttribute("SnowAmmo")) <= 0 then
+            did = Snow.scoop()
+        end
+        if not did then
+            task.wait(0.25)
+        end
+    end
+end
+---------------------------------------------------------------- rewards, bills, pass, codes, gifts, travel, style, missions
+
+local Reward = { State = nil, Season = nil }
+
+local function econState()
+    local res = econ("GetState")
+    if type(res.State) == "table" then
+        Reward.State = res.State
+    end
+    return Reward.State
+end
+
+onEvent("SeasonState", function(st)
+    if type(st) == "table" then
+        Reward.Season = st
+    end
+end)
+
+local function seasonState()
+    Reward.Season = nil
+    fire("Season", { Action = "State" })
+    local t = os.clock()
+    while alive and not Reward.Season and os.clock() - t < 4 do
+        task.wait(0.1)
+    end
+    return Reward.Season
+end
+
+local function claimGap()
+    task.wait(gap(blatant() and 0.15 or rand(1, 3)))
+end
+
+function Reward.daily()
+    local st = econState()
+    if st and type(st.Daily) == "table" and st.Daily.Available then
+        local r = econ("ClaimDaily")
+        if r.Ok then
+            Stat.Claims += 1
+            note("Auto Daily Reward", "Claimed day " .. tostring(st.Daily.Streak or "") .. " of your streak.", "Success")
+        end
+    end
+end
+
+function Reward.bills()
+    local st = econState()
+    if st and num(st.UnpaidBills) > 0 and num(st.UnpaidTotal) <= coins() then
+        local r = econ("PayAll")
+        if r.Ok then
+            note("Auto Pay Bills", "Paid " .. short(st.UnpaidTotal) .. " coins of bills.", "Success")
+        end
+    end
+end
+
+-- the pass: every free tier you reached (and VIP tiers if you own VIP), the daily tasks and the bonus present
+function Reward.pass()
+    local st = seasonState()
+    if not st then
+        return
+    end
+    local cfg = M.SeasonConfig
+    local season = cfg and menu(cfg, "Current")
+    local tier = 0
+    if season then
+        local ok, t = call(cfg.TierOf, season, num(st.XP))
+        tier = ok and num(t) or 0
+    end
+    if S.AutoTiers and tier > 0 then
+        local claimed = { Free = {}, Vip = {} }
+        for _, v in ipairs(type(st.Free) == "table" and st.Free or {}) do
+            claimed.Free[v] = true
+        end
+        for _, v in ipairs(type(st.Vip) == "table" and st.Vip or {}) do
+            claimed.Vip[v] = true
+        end
+        for i = 1, tier do
+            for _, track in ipairs({ "Free", "Vip" }) do
+                local avail = type(st.Available) == "table" and st.Available[i] and st.Available[i][track]
+                if avail and not claimed[track][i] and (track == "Free" or st.HasVip) then
+                    fire("Season", { Action = "Claim", Track = track, Tier = i })
+                    Stat.Claims += 1
+                    claimGap()
+                end
+            end
+        end
+    end
+    local all = true
+    if type(st.Tasks) == "table" then
+        for i, t in ipairs(st.Tasks) do
+            if type(t) == "table" then
+                if num(t.Have) >= num(t.Need, 1) and not t.Claimed then
+                    if S.AutoTasks then
+                        fire("Season", { Action = "ClaimTask", Index = i })
+                        Stat.Claims += 1
+                        claimGap()
+                    else
+                        all = false
+                    end
+                elseif not t.Claimed then
+                    all = false
+                end
+            end
+        end
+    else
+        all = false
+    end
+    if S.AutoBonus and all and type(st.Bonus) == "table" and not st.Bonus.Claimed then
+        fire("Season", { Action = "ClaimBonus" })
+        Stat.Claims += 1
+    end
+end
+
+function Reward.redeem(code)
+    code = tostring(code or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if code == "" then
+        note("Redeem Code", "Type a code first.", "Warning")
+        return
+    end
+    task.spawn(function()
+        local r = ask("Codes", code)
+        if type(r) == "table" and r.Ok then
+            note("Redeem Code", tostring(r.Message or ("Redeemed " .. code .. ".")), "Success")
+        else
+            note("Redeem Code", tostring(type(r) == "table" and r.Message or "That code didn't work."), "Error")
+        end
+    end)
+end
+
+function Reward.starterGift()
+    local f = workspace:FindFirstChild("StarterGifts")
+    for _, g in ipairs(f and f:GetChildren() or {}) do
+        if g:IsA("Model") and g:GetAttribute("StarterGiftOwner") == LP.UserId then
+            Body.take("Travel")
+            Move.stop()
+            Move.to(g, 2.5, 60, "Going to your gift")
+            local r, p = root(), posOf(g)
+            if r and p then
+                r.CFrame = CFrame.lookAt(r.Position, Vector3.new(p.X, r.Position.Y, p.Z))
+            end
+            fire("StarterGift", "Open")
+            Body.free("Travel")
+            note("Claim Starter Gift", "Opened your starter gift.", "Success")
+            return true
+        end
+    end
+    note("Claim Starter Gift", "You have no starter gift waiting.", "Info")
+    return false
+end
+
+function Reward.communityGift()
+    local gifts = M.GiftConfig and M.GiftConfig.Gifts or {}
+    local n = 0
+    for _, g in ipairs(gifts) do
+        if g.Reached and not g.Retired and LP:GetAttribute("Gift_" .. tostring(g.Id)) == false then
+            fire("CommunityGift", "Open", g.Id)
+            n += 1
+            claimGap()
+        end
+    end
+    note("Claim Community Gift", n > 0 and ("Opened " .. n .. " gift(s).") or "No community gift waiting.", n > 0 and "Success" or "Info")
+end
+
+-- Exchange Cash: trades the biggest Cash pack you can for coins
+function Reward.exchange()
+    local cash = num(LP:GetAttribute("PremiumBalance"))
+    local opts = { 250, 50, 10 }
+    for _, amount in ipairs(opts) do
+        if cash >= amount then
+            fire("Premium", "Exchange", amount, "Home")
+            note("Exchange Cash", "Traded " .. amount .. " Cash for " .. short(amount * 100) .. " coins.", "Success")
+            return
+        end
+    end
+    note("Exchange Cash", "You need at least 10 Cash.", "Warning")
+end
+
+---------------------------------------------------------------- travel
+
+local Travel = {}
+
+function Travel.places()
+    local list = M.TownPlaces and M.TownPlaces.List or {}
+    local names = {}
+    for _, p in ipairs(list) do
+        names[#names + 1] = p.Name
+    end
+    if #names == 0 then
+        names = { "Founders Square" }
+    end
+    return names
+end
+
+function Travel.find(name)
+    for _, p in ipairs(M.TownPlaces and M.TownPlaces.List or {}) do
+        if p.Name == name or p.Id == name then
+            return p.Position
+        end
+    end
+    return nil
+end
+
+function Travel.go(name)
+    local pos = Travel.find(name)
+    if not pos then
+        note("Go To Place", "Couldn't find " .. tostring(name) .. ".", "Warning")
+        return
+    end
+    task.spawn(function()
+        Body.take("Travel")
+        Move.stop()
+        cancelAction()
+        local ok = Move.to(pos, 8, 240, "Going to " .. name)
+        Body.free("Travel")
+        note("Go To Place", ok and ("Arrived at " .. name .. ".") or ("Couldn't reach " .. name .. "."), ok and "Success" or "Warning")
+    end)
+end
+
+function Travel.home()
+    task.spawn(function()
+        Move.stop()
+        local r = ask("Home")
+        if type(r) == "table" and r.Ok == false then
+            note("Go Home", tostring(r.Message or "Couldn't go home right now."), "Warning")
+        else
+            note("Go Home", "Back at your lot.", "Success")
+        end
+    end)
+end
+
+---------------------------------------------------------------- style
+
+local Style = {}
+
+function Style.titles()
+    local _, owned = csvSet(LP:GetAttribute("TitlesOwned"))
+    local names, byName = { "None" }, {}
+    local all = M.TitleConfig and M.TitleConfig.Titles or {}
+    local set = {}
+    for _, id in ipairs(owned) do
+        set[id] = true
+    end
+    for _, t in ipairs(all) do
+        if set[t.Id] then
+            local label = tostring(t.Text or t.Id)
+            names[#names + 1] = label
+            byName[label] = t.Id
+        end
+    end
+    Style.ByName = byName
+    return names
+end
+
+function Style.equip(name)
+    if name == "None" or not name then
+        fire("Titles", "Hide")
+        return
+    end
+    Style.titles()
+    local id = Style.ByName and Style.ByName[name]
+    if id then
+        fire("Titles", "Equip", id)
+    end
+end
+
+function Style.emotes()
+    local names = {}
+    for _, e in ipairs(M.EmoteCatalog and M.EmoteCatalog.List or {}) do
+        names[#names + 1] = e.Name
+    end
+    if #names == 0 then
+        names = { "Wave" }
+    end
+    return names
+end
+
+function Style.play(name)
+    for _, e in ipairs(M.EmoteCatalog and M.EmoteCatalog.List or {}) do
+        if e.Name == name or e.Id == name then
+            fire("Emote", "Play", e.Id, workspace:GetServerTimeNow())
+            return
+        end
+    end
+end
+
+---------------------------------------------------------------- missions (only the ones that cost no coins)
+
+
+
+local function missionDone(id)
+    local st = Reward.State
+    for _, m in ipairs(st and type(st.Missions) == "table" and st.Missions or {}) do
+        if m.Id == id then
+            return m.Done == true
+        end
+    end
+    return true
+end
+
+local function cityHall()
+    local f = workspace:FindFirstChild("CityHallStaff")
+    local m = f and f:FindFirstChildWhichIsA("Model", true)
+    return m and posOf(m) or nil
+end
+
+function Life.missions()
+    if not S.AutoMissions or not due("missions", 20) then
+        return false
+    end
+    econState()
+    if not Reward.State then
+        return false
+    end
+    if not missionDone("PayBill") and num(Reward.State.UnpaidBills) > 0 then
+        econ("PayAll")
+        return true
+    end
+    if not missionDone("VisitDowntown") then
+        local p = Travel.find("Square")
+        if p and Move.to(p, 10, 240, "Mission: visit downtown") then
+            return true
+        end
+    end
+    if not missionDone("VisitCityHall") then
+        local p = cityHall()
+        if p and Move.to(p, 12, 240, "Mission: go to City Hall") then
+            return true
+        end
+    end
+    if not missionDone("CookMeal") then
+        local was = S.AutoCook
+        S.AutoCook = true
+        local did = Life.cook()
+        S.AutoCook = was
+        if did then
+            return true
+        end
+    end
+    if not missionDone("ShowerAndSleep") then
+        for _, n in ipairs({ "Hygiene", "Energy" }) do
+            local m, opt = bestFor(n)
+            if m and use(m, opt, "Mission: " .. (n == "Hygiene" and "shower" or "sleep")) then
+                hold(n)
+                return true
+            end
+        end
+    end
+    return false
+end
+---------------------------------------------------------------- visuals: ESP, fullbright, no fog
+
+local Vis = { Tags = {}, Root = nil }
+
+local function guiRoot()
+    if Vis.Root and Vis.Root.Parent then
+        return Vis.Root
+    end
+    local parent
+    if Env.hui then
+        local ok, h = pcall(gethui)
+        parent = ok and h or nil
+    end
+    if not parent then
+        local ok, cg = pcall(function()
+            return game:GetService("CoreGui")
+        end)
+        parent = ok and cg or LP:WaitForChild("PlayerGui")
+    end
+    local f = Instance.new("Folder")
+    f.Name = "SARHUB_RB_ESP"
+    local ok = pcall(function()
+        f.Parent = parent
+    end)
+    if not ok then
+        f.Parent = LP:WaitForChild("PlayerGui")
+    end
+    Vis.Root = f
+    return f
+end
+
+local function makeTag(model, color)
+    local head = model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+    if not head then
+        return nil
+    end
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "Tag"
+    bb.AlwaysOnTop = true
+    bb.Size = UDim2.fromOffset(160, 34)
+    bb.StudsOffset = Vector3.new(0, 2.6, 0)
+    bb.Adornee = head
+    bb.MaxDistance = 600
+    local t = Instance.new("TextLabel")
+    t.BackgroundTransparency = 1
+    t.Size = UDim2.fromScale(1, 1)
+    t.Font = Enum.Font.GothamBold
+    t.TextSize = 13
+    t.TextStrokeTransparency = 0.4
+    t.TextColor3 = color
+    t.Parent = bb
+    bb.Parent = guiRoot()
+    local hl = Instance.new("Highlight")
+    hl.FillTransparency = 0.75
+    hl.OutlineTransparency = 0.1
+    hl.FillColor = color
+    hl.OutlineColor = color
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.Adornee = model
+    hl.Parent = guiRoot()
+    return { bb = bb, label = t, hl = hl, model = model }
+end
+
+local function drop(key)
+    local tag = Vis.Tags[key]
+    if tag then
+        pcall(function()
+            tag.bb:Destroy()
+            tag.hl:Destroy()
+        end)
+        Vis.Tags[key] = nil
+    end
+end
+
+function Vis.clear()
+    for k in pairs(Vis.Tags) do
+        drop(k)
+    end
+end
+
+-- keeps one tag per player / resident in range; Roblox only draws 31 highlights, so the closest get them
+function Vis.step()
+    local want = {}
+    local r = root()
+    if S.PlayerESP then
+        for _, p in ipairs(Players:GetPlayers()) do
+            local c = p.Character
+            if p ~= LP and c and c:FindFirstChild("HumanoidRootPart") then
+                want[c] = { kind = "Player", name = shown(p), color = COLORS.Player }
+            end
+        end
+    end
+    if S.ResidentESP then
+        local tag = M.ResidentMenu and M.ResidentMenu.Tag or "RoburbiaResident"
+        local ok, list = pcall(CollectionService.GetTagged, CollectionService, tag)
+        for _, m in ipairs(ok and list or {}) do
+            if m:IsA("Model") and distTo(m) < 400 then
+                local nm = m:GetAttribute("DisplayName") or m.Name
+                want[m] = { kind = "Resident", name = tostring(nm), color = COLORS.Resident }
+            end
+        end
+    end
+    for key in pairs(Vis.Tags) do
+        if not want[key] or not key.Parent then
+            drop(key)
+        end
+    end
+    local order = {}
+    for m, info in pairs(want) do
+        local tag = Vis.Tags[m]
+        if not tag then
+            tag = makeTag(m, info.color)
+            Vis.Tags[m] = tag
+        end
+        if tag then
+            local d = r and posOf(m) and (posOf(m) - r.Position).Magnitude or 0
+            tag.label.Text = string.format("%s  [%dm]", info.name, math.floor(d))
+            tag.label.TextColor3 = info.color
+            tag.hl.FillColor, tag.hl.OutlineColor = info.color, info.color
+            order[#order + 1] = { tag = tag, d = d }
+        end
+    end
+    table.sort(order, function(a, b)
+        return a.d < b.d
+    end)
+    for i, o in ipairs(order) do
+        o.tag.hl.Enabled = i <= 30
+    end
+end
+
+-- Fullbright / No Fog keep what the game had and put it back when turned off
+local Light = { Saved = nil }
+local function saveLight()
+    if not Light.Saved then
+        Light.Saved = { Ambient = Lighting.Ambient, Brightness = Lighting.Brightness,
+            FogEnd = Lighting.FogEnd, FogStart = Lighting.FogStart, OutdoorAmbient = Lighting.OutdoorAmbient, Atmos = {} }
+        for _, a in ipairs(Lighting:GetChildren()) do
+            if a:IsA("Atmosphere") then
+                Light.Saved.Atmos[a] = a.Density
+            end
+        end
+    end
+end
+
+function Light.step()
+    if S.Fullbright or S.NoFog then
+        saveLight()
+    end
+    if S.Fullbright then
+        Lighting.Ambient = Color3.fromRGB(178, 178, 178)
+        Lighting.OutdoorAmbient = Color3.fromRGB(178, 178, 178)
+        Lighting.Brightness = 2
+    end
+    if S.NoFog then
+        Lighting.FogEnd = 1e6
+        Lighting.FogStart = 1e6
+        for _, a in ipairs(Lighting:GetChildren()) do
+            if a:IsA("Atmosphere") then
+                if Light.Saved.Atmos[a] == nil then
+                    Light.Saved.Atmos[a] = a.Density
+                end
+                a.Density = 0
+            end
+        end
+    end
+end
+
+function Light.restore(which)
+    local s = Light.Saved
+    if not s then
+        return
+    end
+    pcall(function()
+        if which ~= "NoFog" then
+            Lighting.Ambient, Lighting.OutdoorAmbient, Lighting.Brightness = s.Ambient, s.OutdoorAmbient, s.Brightness
+        end
+        if which ~= "Fullbright" then
+            Lighting.FogEnd, Lighting.FogStart = s.FogEnd, s.FogStart
+            for a, d in pairs(s.Atmos) do
+                if a.Parent then
+                    a.Density = d
+                end
+            end
+        end
+    end)
+    if not S.Fullbright and not S.NoFog then
+        Light.Saved = nil
+    end
+end
+---------------------------------------------------------------- low-end mode, anti AFK, servers and staff
+
+local fxConn, SavedFx = nil, {}
+local function hideFx(d)
+    if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") or d:IsA("Smoke") or d:IsA("Sparkles") or d:IsA("Fire") then
+        if SavedFx[d] == nil then
+            SavedFx[d] = d.Enabled
+        end
+        d.Enabled = false
+    end
+end
+
+local savedShadows = Lighting.GlobalShadows
+local function applyLowEnd(v)
+    if fxConn then
+        fxConn:Disconnect()
+        fxConn = nil
+    end
+    if v then
+        savedShadows = Lighting.GlobalShadows
+        Lighting.GlobalShadows = false
+        task.spawn(function()
+            for i, d in ipairs(workspace:GetDescendants()) do
+                hideFx(d)
+                if i % 4000 == 0 then
+                    task.wait()
+                end
+            end
+        end)
+        fxConn = workspace.DescendantAdded:Connect(hideFx)
+    else
+        Lighting.GlobalShadows = savedShadows
+        for d, was in pairs(SavedFx) do
+            pcall(function()
+                d.Enabled = was
+            end)
+        end
+        SavedFx = {}
+    end
+    pcall(function()
+        settings().Rendering.QualityLevel = v and Enum.QualityLevel.Level01 or Enum.QualityLevel.Automatic
+    end)
+end
+
+-- Auto Rejoin: when Roblox shows a disconnect or kick message, rejoin the game
+pcall(function()
+    track(game:GetService("GuiService").ErrorMessageChanged:Connect(function(msg)
+        if S.AutoRejoin and alive and typeof(msg) == "string" and msg ~= "" then
+            task.delay(2, function()
+                if alive and S.AutoRejoin then
+                    pcall(TeleportService.Teleport, TeleportService, game.PlaceId, LP)
+                end
+            end)
+        end
+    end))
+end)
+
+-- the game stops counting you as active after 300 seconds without input (no level XP), Roblox kicks after 20 minutes:
+-- the game's own Active signal every minute and a real key press every few minutes keep both happy
+local function afkStep()
+    if not S.AntiAFK then
+        return
+    end
+    if due("active", 60) then
+        fire("Active")
+    end
+    if due("afk", 180) then
+        if VIM then
+            pcall(function()
+                VIM:SendKeyEvent(true, Enum.KeyCode.F13, false, game)
+                VIM:SendKeyEvent(false, Enum.KeyCode.F13, false, game)
+            end)
+        end
+        pcall(function()
+            local vu = game:GetService("VirtualUser")
+            vu:CaptureController()
+            vu:ClickButton2(Vector2.new())
+        end)
+    end
+end
+track(LP.Idled:Connect(function()
+    if S.AntiAFK then
+        pcall(function()
+            local vu = game:GetService("VirtualUser")
+            vu:CaptureController()
+            vu:ClickButton2(Vector2.new())
+        end)
+    end
+end))
+
+local function serverHop(smallest)
+    note("Servers", "Looking for another server", "Info")
+    task.spawn(function()
+        local ok, dataT = pcall(function()
+            return HttpService:JSONDecode(game:HttpGet("https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"))
+        end)
+        local best, bestN
+        for _, s in ipairs(ok and type(dataT) == "table" and dataT.data or {}) do
+            local n = tonumber(s.playing) or 0
+            if s.id ~= game.JobId and n > 0 and n < (tonumber(s.maxPlayers) or 0) then
+                if not best or (smallest and n < bestN) or (not smallest and n > bestN) then
+                    best, bestN = s.id, n
+                end
+            end
+        end
+        if best then
+            TeleportService:TeleportToPlaceInstance(game.PlaceId, best, LP)
+        else
+            note("Servers", "No other server found, try again soon", "Warning")
+        end
+    end)
+end
+
+-- staff: the owner, the admins and moderators on the game's own staff list, and the top ranks of its group
+local Staff = { Told = {}, Here = {} }
+
+local function staffList()
+    local cfg = M.TitleConfig or {}
+    local ids = { [tonumber(cfg.OwnerUserId) or 2518248950] = true, [2518248950] = true }
+    if game.CreatorType == Enum.CreatorType.User then
+        ids[game.CreatorId] = true
+    end
+    for role, def in pairs(type(cfg.Staff) == "table" and cfg.Staff or {}) do
+        if role ~= "ContentCreator" and type(def) == "table" then
+            for _, id in ipairs(def.UserIds or {}) do
+                ids[id] = true
+            end
+        end
+    end
+    return ids, tonumber(cfg.GroupId) or 332868682
+end
+
+local function isStaff(p)
+    local ids, group = staffList()
+    if ids[p.UserId] then
+        return true
+    end
+    local ok, rank = pcall(p.GetRankInGroup, p, group)
+    return ok and num(rank) >= 250
+end
+
+local function staffWatching()
+    return S.StaffWatch or S.StaffLeave or S.StaffPanic or S.StaffAction ~= "Notify"
+end
+
+function Staff.act()
+    local a = S.StaffAction
+    if (S.StaffPanic or a == "Panic" or a == "Panic + Leave") and Staff.Panic then
+        Staff.Panic()
+    end
+    if S.StaffLeave or a == "Leave" or a == "Panic + Leave" then
+        serverHop(false)
+    end
+end
+
+function Staff.check(p)
+    if p == LP or not staffWatching() or Staff.Told[p.UserId] then
+        return
+    end
+    task.spawn(function()
+        if isStaff(p) and not Staff.Told[p.UserId] then
+            Staff.Told[p.UserId] = true
+            Staff.Here[p.UserId] = shown(p)
+            note("Staff Joined", shown(p) .. " joined the server (Roburbia staff).", "Warning", 8)
+            Staff.act()
+        end
+    end)
+end
+
+function Staff.left(p)
+    local name = Staff.Here[p.UserId]
+    if not name then
+        return
+    end
+    Staff.Here[p.UserId] = nil
+    Staff.Told[p.UserId] = nil
+    if staffWatching() then
+        note("Staff Left", name .. " left the server.", "Success", 6)
+    end
+end
+
+function Staff.all()
+    for _, p in ipairs(Players:GetPlayers()) do
+        Staff.check(p)
+    end
+end
+
+boot("part ready: misc")
+---------------------------------------------------------------- UI (its own function so its locals get their own register budget)
+local cleanup, panic, slowStep, wake
+
+-- these send the game's own messages, so they need the game's remotes
+local LIVE_NEEDED = {
+    AutoFish = true, AutoHospital = true, AutoNeeds = true, AutoCook = true, AutoRead = true, AutoWorkout = true,
+    AutoMusic = true, AutoComputer = true, AutoPaint = true, AutoTill = true, AutoPlant = true, AutoHarvest = true,
+    AutoWater = true, AutoTalk = true, AutoBaby = true, AutoDaily = true, AutoTiers = true, AutoBills = true,
+}
+
+local JOB_IDS = { "Fisher", "Delivery", "Market", "Diner", "Florist", "Barista", "Cleaner", "Gardener", "Hospital", "Fashion", "ToyWorkshop" }
+local function jobLabels()
+    local names, byName = {}, {}
+    local jobs = M.EconConfig and M.EconConfig.Jobs or {}
+    for _, id in ipairs(JOB_IDS) do
+        local label = jobs[id] and jobs[id].Name or id
+        names[#names + 1] = label
+        byName[label] = id
+    end
+    return names, byName
+end
+
+local function rodLabels()
+    local out = { "Best Owned" }
+    for _, r in ipairs(M.FishConfig and M.FishConfig.Rods or {}) do
+        out[#out + 1] = r.Name
+    end
+    return out
+end
+
+local function cropLabels()
+    local list = {}
+    for id, c in pairs(M.GardenConfig and M.GardenConfig.Crops or {}) do
+        list[#list + 1] = { id = id, order = num(c.Order, 99) }
+    end
+    table.sort(list, function(a, b)
+        return a.order < b.order
+    end)
+    local out = {}
+    for _, c in ipairs(list) do
+        out[#out + 1] = c.id
+    end
+    if #out == 0 then
+        out = { "Carrot", "Sunflower", "Cranberry", "Corn", "Pumpkin", "Apple" }
+    end
+    return out
+end
+
+local function buildUI()
+    Window = SAR:CreateWindow({
+        Title = "SARHUB | Roburbia",
+        Subtitle = "Made by TheGreatSar on scriptblox.com",
+        Folder = FOLDER,
+        -- plain look: no holiday theme, no snow, no lights, no hat
+        Theme = "Dark",
+        Snow = false,
+        Lights = false,
+        SantaHat = false,
+        OnDestroy = function()
+            if cleanup then
+                cleanup()
+            else
+                alive = false
+            end
+        end,
+    })
+    boot("menu window ready")
+    pcall(function()
+        Window:SetAccent(ACCENT)
+    end)
+    pcall(function()
+        Window:SetSnow(false)
+        Window:SetLights(false)
+    end)
+
+    -- a loaded config brings its own values, so the mode preset stays out of the way
+    local rawLoad = Window.LoadConfig
+    Window.LoadConfig = function(self, name)
+        Loading = true
+        local a, b = rawLoad(self, name)
+        Loading = false
+        wake()
+        return a, b
+    end
+
+    local right, toggles = {}, {}
+    local made = 0
+    local function breathe()
+        made = made + 1
+        if made % 4 == 0 then
+            task.wait()
+        end
+    end
+
+    local function T(ch, k, title, desc, extra)
+        breathe()
+        UI[k] = ch:Toggle({
+            Title = title, Desc = desc, Flag = k, Default = S[k] or false, CallOnCreate = false,
+            Callback = function(v)
+                S[k] = v == true
+                if S[k] and not Loading and LIVE_NEEDED[k] and not Env.live then
+                    note(title, "The game's remotes weren't found, so this can't run. Try Rescan in Misc.", "Warning", 5)
+                end
+                if right[k] then
+                    right[k]:Set(S[k], true)
+                end
+                if extra then
+                    extra(S[k])
+                end
+                wake()
+            end,
+        })
+        toggles[k] = UI[k]
+        return UI[k]
+    end
+    local function SL(ch, k, title, desc, min, max, inc, extra)
+        breathe()
+        UI[k] = ch:Slider({
+            Title = title, Desc = desc, Min = min, Max = max, Increment = inc, Default = S[k], Flag = k, CallOnCreate = false,
+            Callback = function(v)
+                S[k] = tonumber(v) or S[k]
+                if extra then
+                    extra(S[k])
+                end
+            end,
+        })
+    end
+    local function DD(ch, k, title, desc, values, extra)
+        breathe()
+        UI[k] = ch:Dropdown({
+            Title = title, Desc = desc, Values = values, Default = S[k], Flag = k, CallOnCreate = false,
+            Callback = function(v)
+                if v ~= nil then
+                    S[k] = v
+                    if extra and not Loading then
+                        extra(v)
+                    end
+                end
+            end,
+        })
+        return UI[k]
+    end
+    local function BT(ch, title, desc, fn)
+        breathe()
+        ch:Button({ Title = title, Desc = desc, Callback = fn })
+    end
+    local function CP(ch, key0, title, desc)
+        breathe()
+        ch:ColorPicker({
+            Title = title, Desc = desc, Default = COLORS[key0], Flag = "Color" .. key0, CallOnCreate = false,
+            Callback = function(c)
+                if typeof(c) == "Color3" then
+                    COLORS[key0] = c
+                end
+            end,
+        })
+    end
+
+    ------------------------------------------------ Home
+    local Ho = Window:Tab({ Title = "Home" })
+    local MODE_TEXT = {
+        Legit = "Legit: you walk everywhere at the game's own speed and around walls, casts, hooks and minigames take human times, needs are topped up under 35%, and claims go one at a time with short pauses.",
+        Blatant = "Blatant: Move By switches to Teleport, fish and treatments are reported in the shortest time the game accepts with perfect scores, needs are topped up under 60%, and everything runs back to back.",
+    }
+    local mc = Ho:Channel("mode")
+    breathe()
+    UI.Mode = mc:Dropdown({
+        Title = "Mode", Desc = "Sets how hard the script acts.", Values = { "Legit", "Blatant" }, Default = S.Mode, Flag = "Mode",
+        CallOnCreate = false,
+        Callback = function(v)
+            if v == nil then
+                return
+            end
+            S.Mode = v
+            if not Loading then
+                for k, x in pairs(PRESETS[v] or {}) do
+                    S[k] = x
+                    if UI[k] then
+                        UI[k]:Set(x, true)
+                    end
+                end
+                wake()
+                note("Mode", v .. " applied.", v == "Legit" and "Success" or "Warning")
+            end
+            UI.ModeBox:SetDesc(MODE_TEXT[v] or MODE_TEXT.Legit)
+        end,
+    })
+    SL(mc, "ActionDelay", "Action Delay", "Extra wait in milliseconds before every automatic action, 0 is instant.", 0, 2000, 25)
+    UI.ModeBox = mc:Paragraph({ Title = "Current Mode", Content = MODE_TEXT.Legit })
+
+    local df = Ho:Channel("difference")
+    for i, row in ipairs(DIFFERENCE) do
+        breathe()
+        df:Paragraph({ Title = row[1], Content = "Legit: " .. row[2] .. "\nBlatant: " .. row[3] })
+        if i % 3 == 0 and i < #DIFFERENCE then
+            df:Divider()
+        end
+    end
+
+    local mv = Ho:Channel("movement")
+    DD(mv, "MoveBy", "Move By", "Walk goes around walls at the game's speed, Teleport jumps there.", { "Walk", "Teleport" }, function(v)
+        if v == "Teleport" and not blatant() then
+            note("Move By", "Teleport is seen by the server, keep it for Blatant.", "Warning", 5)
+        end
+    end)
+    DD(mv, "TeleportStyle", "Teleport Style", "Instant is one jump, Short Hops follows the path in small steps.", { "Short Hops", "Instant" })
+    SL(mv, "HopDistance", "Hop Distance", "How far each short hop goes, in studs.", 4, 40, 1)
+    boot("menu tab: Home")
+
+    ------------------------------------------------ Money
+    local Mo = Window:Tab({ Title = "Money" })
+    local fi = Mo:Channel("fishing")
+    T(fi, "AutoFish", "Auto Fish", "Walks to a spot, casts, hooks and lands fish on its own.")
+    T(fi, "PerfectCatch", "Perfect Catch", "Reports every fight as a perfect catch for the bonus.")
+    T(fi, "FishShift", "Fish On Shift", "Starts a Fisher shift when you fish so you earn wages too.")
+    DD(fi, "FishSpot", "Fishing Spot", "Which fishing spot Auto Fish goes to.", { "Nearest", "Random" })
+    fi:Divider()
+    T(fi, "AutoRod", "Auto Buy Best Rod", "Buys the best rod you can afford before fishing.")
+    DD(fi, "EquipRod", "Equip Rod", "The rod you fish with.", rodLabels(), function()
+        task.spawn(Fish.equip)
+    end)
+
+    local ho = Mo:Channel("hospital")
+    T(ho, "AutoHospital", "Auto Hospital Shift", "Clocks in at the hospital and calls, treats and checks out patients.")
+    T(ho, "PerfectTreat", "Perfect Treatment", "Finishes every treatment minigame with your Treatment Score.")
+    SL(ho, "TreatScore", "Treatment Score", "The score Legit sends for each treatment, in percent.", 50, 100, 1)
+
+    local jo = Mo:Channel("jobs")
+    local jobNames, jobByName = jobLabels()
+    if not jobByName[S.Job] then
+        for label, id in pairs(jobByName) do
+            if id == S.Job then
+                S.Job = label
+            end
+        end
+    end
+    DD(jo, "Job", "Job", "The job Go To Work and Clock In use.", jobNames)
+    BT(jo, "Go To Work", "Goes to your job and clocks in.", function()
+        task.spawn(Jobs.goWork, jobByName[S.Job] or S.Job)
+    end)
+    BT(jo, "Clock In", "Clocks in where you are standing.", function()
+        task.spawn(function()
+            local r = job("ClockIn", jobByName[S.Job] or S.Job)
+            note("Clock In", r.Ok and "Clocked in." or tostring(r.Message or "Go to the workplace first."), r.Ok and "Success" or "Warning")
+        end)
+    end)
+    BT(jo, "Clock Out", "Ends your shift and takes your pay.", function()
+        task.spawn(function()
+            local r = job("ClockOut")
+            note("Clock Out", r.Ok and "Shift ended." or tostring(r.Message or "You aren't on a shift."), r.Ok and "Success" or "Info")
+        end)
+    end)
+
+    local ga = Mo:Channel("garden")
+    T(ga, "AutoTill", "Auto Till", "Tills every empty plot in your garden beds.")
+    T(ga, "AutoPlant", "Auto Plant", "Plants your Crop in every tilled plot.")
+    T(ga, "AutoWater", "Auto Water", "Waters every plant that is dry.")
+    T(ga, "AutoHarvest", "Auto Harvest", "Harvests every plant that is ready.")
+    T(ga, "AutoSellHarvest", "Auto Sell Harvest", "Sells your harvest basket when it has crops in it.")
+    DD(ga, "Crop", "Crop", "What Auto Plant plants (Pumpkin pays the most).", cropLabels())
+
+    local pa = Mo:Channel("painting")
+    T(pa, "AutoPaint", "Auto Paint", "Paints on your easel until the painting is done.")
+    T(pa, "AutoSellPaint", "Auto Sell Paintings", "Sells finished paintings and scraps ones worth less than Sell Above.")
+    SL(pa, "SellAbove", "Sell Above", "Only sells paintings worth at least this many coins.", 0, 400, 5)
+    boot("menu tab: Money")
+
+    ------------------------------------------------ Life
+    local Li = Window:Tab({ Title = "Life" })
+    local ne = Li:Channel("needs")
+    T(ne, "AutoNeeds", "Auto Needs", "Uses your furniture to top up any need that gets low.")
+    SL(ne, "NeedsUnder", "Needs Under", "A need under this percent gets topped up.", 5, 90, 1)
+    ne:Divider()
+    T(ne, "Hunger", "Hunger", "Auto Needs looks after Hunger.")
+    T(ne, "Energy", "Energy", "Auto Needs looks after Energy.")
+    T(ne, "Hygiene", "Hygiene", "Auto Needs looks after Hygiene.")
+    T(ne, "Fun", "Fun", "Auto Needs looks after Fun.")
+    T(ne, "Comfort", "Comfort", "Auto Needs looks after Comfort.")
+    T(ne, "Bladder", "Bladder", "Auto Needs looks after Bladder.")
+    ne:Divider()
+    T(ne, "EatFromBag", "Eat From Bag", "Eats snacks from your bag first when you're hungry.")
+    T(ne, "AutoWake", "Auto Wake Up", "Wakes you up right away when you faint.")
+    T(ne, "AutoWarm", "Auto Warm Up", "Unfreezes you right away when you freeze in the cold.")
+    T(ne, "AutoUmbrella", "Auto Umbrella", "Opens your umbrella in the rain and closes it after.")
+
+    local ch = Li:Channel("chores")
+    T(ch, "AutoTrash", "Auto Trash", "Empties your trash bins when they have trash in them.")
+    T(ch, "AutoLaundry", "Auto Laundry", "Picks up dirty clothes, fills the basket and runs the washer.")
+    T(ch, "AutoIron", "Auto Ironing", "Sets up the ironing board and irons clothes.")
+    T(ch, "AutoVacuum", "Auto Vacuum", "Vacuums up spilled soil.")
+    ch:Divider()
+    T(ch, "AutoMop", "Auto Mop", "Mops up puddles and spilled soil.")
+    T(ch, "AutoMess", "Auto Clean Messes", "Picks up thrown clothes, stands plants back up and scrubs wall drawings.")
+    T(ch, "AutoDishes", "Auto Dishes", "Washes dirty dishes or loads and runs the dishwasher.")
+    T(ch, "AutoRobot", "Auto Robot Vacuum", "Starts your robot vacuum every 10 minutes.")
+    boot("menu tab: Life")
+
+    ------------------------------------------------ Skills
+    local Sk = Window:Tab({ Title = "Skills" })
+    local sk = Sk:Channel("skills")
+    T(sk, "AutoRead", "Auto Read Books", "Reads the skill book for your lowest skill.")
+    T(sk, "AutoBuyBooks", "Auto Buy Books", "Buys the next skill book volume when you need it.")
+    T(sk, "AutoWorkout", "Auto Workout", "Trains Fitness on your gym equipment.")
+    T(sk, "AutoMusic", "Auto Play Music", "Trains Music on your instrument.")
+    T(sk, "AutoComputer", "Auto Use Computer", "Practices programming, then does freelance work for coins at Logic 10.")
+    sk:Divider()
+    T(sk, "AutoCook", "Auto Cook", "Cooks the best recipe you can make and eats it when hungry.")
+    T(sk, "PerfectCook", "Perfect Cooking", "Taps the chop minigame on every beat.")
+    sk:Divider()
+    T(sk, "StopAtMax", "Stop At Level 10", "Skips a skill once it reaches level 10.")
+    boot("menu tab: Skills")
+
+    ------------------------------------------------ Family
+    local Fa = Window:Tab({ Title = "Family" })
+    local ba = Fa:Channel("baby")
+    T(ba, "AutoBaby", "Auto Baby Care", "Feeds, naps, changes and cuddles your baby when a need gets low.")
+    SL(ba, "BabyUnder", "Baby Needs Under", "A baby need under this percent gets looked after.", 5, 90, 1)
+    ba:Divider()
+    T(ba, "AutoBabyPlay", "Auto Play With Baby", "Plays with your baby whenever it can.")
+    T(ba, "AutoTeach", "Auto Teach Baby", "Teaches your baby whenever it can.")
+    T(ba, "AutoStory", "Auto Read Story", "Reads your baby a story when it gets sleepy.")
+    T(ba, "AutoPotty", "Auto Empty Potty", "Empties the potty whenever it's used.")
+
+    local pe = Fa:Channel("pet")
+    T(pe, "FullPetNeeds", "Full Pet Needs", "Keeps every need of your puppy full.")
+    T(pe, "AutoPetCare", "Auto Pet Care", "Feeds, waters, bathes and plays with your puppy when it needs it.")
+    boot("menu tab: Family")
+
+    ------------------------------------------------ Town
+    local To = Window:Tab({ Title = "Town" })
+    local so = To:Channel("social")
+    T(so, "AutoTalk", "Auto Talk", "Talks to residents near you for Charisma and friendship.")
+    SL(so, "TalkRange", "Talk Range", "How far away a resident can be, in studs.", 10, 300, 5)
+    T(so, "FriendlyOnly", "Friendly Topics Only", "Only uses friendly topics so friendships go up.")
+    so:Divider()
+    T(so, "Horoscope", "Daily Horoscope", "Turns your daily horoscope card for +10% skill XP.")
+
+    local sn = To:Channel("snowball fight")
+    T(sn, "SnowAim", "Snowball Aim", "Your throws go straight to the best target.", function(v)
+        if v then
+            Snow.hook()
+            if not Snow.Hooked then
+                note("Snowball Aim", "Your executor can't do this, use Auto Throw instead.", "Warning", 5)
+            end
+        end
+    end)
+    T(sn, "AutoThrow", "Auto Throw", "Throws at the best target whenever you have snow.")
+    T(sn, "AutoScoop", "Auto Scoop", "Walks to a snow pile and scoops when you run out.")
+    DD(sn, "SnowTarget", "Target Priority", "Who gets hit first.", { "Closest", "Players First", "Bots First" })
+
+    local tr = To:Channel("travel")
+    BT(tr, "Go Home", "Takes you back to your lot.", Travel.home)
+    T(tr, "AlwaysRun", "Always Run", "Keeps you running instead of walking.", function(v)
+        fire("Run", v)
+    end)
+    tr:Divider()
+    DD(tr, "Place", "Place", "A place in town.", Travel.places())
+    BT(tr, "Go To Place", "Goes to the place you picked.", function()
+        Travel.go(S.Place)
+    end)
+    tr:Divider()
+    T(tr, "AutoMissions", "Auto Missions", "Does the starter missions that don't cost coins.")
+    boot("menu tab: Town")
+
+    ------------------------------------------------ Rewards
+    local Rw = Window:Tab({ Title = "Rewards" })
+    local cl = Rw:Channel("claims")
+    T(cl, "AutoDaily", "Auto Daily Reward", "Claims your daily reward as soon as it's ready.")
+    T(cl, "AutoTiers", "Auto Pass Tiers", "Claims every pass tier you reached.")
+    T(cl, "AutoTasks", "Auto Pass Tasks", "Claims finished daily pass tasks.")
+    T(cl, "AutoBonus", "Auto Pass Bonus", "Claims the bonus present when all three tasks are done.")
+    cl:Divider()
+    T(cl, "AutoBills", "Auto Pay Bills", "Pays your bills so the power never goes out.")
+
+    local gf = Rw:Channel("codes and gifts")
+    breathe()
+    gf:Input({ Title = "Code", Desc = "A Roburbia code.", Placeholder = "Type a code", Callback = function(v)
+        S.Code = tostring(v or "")
+    end })
+    BT(gf, "Redeem Code", "Sends the code to the game.", function()
+        Reward.redeem(S.Code)
+    end)
+    gf:Divider()
+    BT(gf, "Claim Starter Gift", "Walks to your starter gift and opens it.", function()
+        task.spawn(Reward.starterGift)
+    end)
+    BT(gf, "Claim Community Gift", "Opens every community gift waiting for you.", function()
+        task.spawn(Reward.communityGift)
+    end)
+    BT(gf, "Exchange Cash", "Trades your Cash for coins, 100 coins per Cash.", function()
+        task.spawn(Reward.exchange)
+    end)
+
+    local sy = Rw:Channel("style")
+    UI.TitleDD = DD(sy, "Title", "Title", "Shows a title you own over your head.", Style.titles(), Style.equip)
+    BT(sy, "Hide Title", "Hides your title.", function()
+        fire("Titles", "Hide")
+    end)
+    sy:Divider()
+    DD(sy, "Emote", "Emote", "Plays the emote you pick.", Style.emotes(), Style.play)
+    boot("menu tab: Rewards")
+
+    ------------------------------------------------ Visuals
+    local Vi = Window:Tab({ Title = "Visuals" })
+    local es = Vi:Channel("esp")
+    T(es, "PlayerESP", "Player ESP", "Shows every player's name and distance through walls.")
+    CP(es, "Player", "Player Color", "The color of player ESP.")
+    es:Divider()
+    T(es, "ResidentESP", "Resident ESP", "Shows the town's residents through walls.")
+    CP(es, "Resident", "Resident Color", "The color of resident ESP.")
+    local wo = Vi:Channel("world")
+    T(wo, "Fullbright", "Fullbright", "Lights up the whole map.", function(v)
+        if not v then
+            Light.restore("Fullbright")
+        end
+    end)
+    T(wo, "NoFog", "No Fog", "Removes fog and haze.", function(v)
+        if not v then
+            Light.restore("NoFog")
+        end
+    end)
+    boot("menu tab: Visuals")
+
+    ------------------------------------------------ Misc
+    local Mi = Window:Tab({ Title = "Misc" })
+    local st = Mi:Channel("stats")
+    local statBox = st:Paragraph({ Title = "Stats", Content = "Loading..." })
+
+    local sf = Mi:Channel("staff")
+    T(sf, "StaffWatch", "Staff Watch", "Tells you when Roburbia staff join or leave.", Staff.all)
+    DD(sf, "StaffAction", "When Staff Join", "What the script does when staff join.", { "Notify", "Panic", "Leave", "Panic + Leave" },
+        function()
+            Staff.all()
+        end)
+    sf:Divider()
+    T(sf, "StaffLeave", "Leave On Staff", "Changes server when staff join.", Staff.all)
+    T(sf, "StaffPanic", "Panic On Staff", "Turns every feature off when staff join.", Staff.all)
+
+    local se = Mi:Channel("servers")
+    BT(se, "Rejoin", "Rejoins this server.", function()
+        if #Players:GetPlayers() <= 1 then
+            TeleportService:Teleport(game.PlaceId, LP)
+        else
+            TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LP)
+        end
+    end)
+    BT(se, "Server Hop", "Joins the fullest other server.", function()
+        serverHop(false)
+    end)
+    BT(se, "Emptiest Server", "Joins the emptiest other server.", function()
+        serverHop(true)
+    end)
+    se:Divider()
+    T(se, "AutoRejoin", "Auto Rejoin", "Rejoins the game when you get disconnected or kicked.")
+
+    local pf = Mi:Channel("performance")
+    T(pf, "LowEnd", "Low-End Mode", "Turns off shadows and effects and scans furniture less often.", applyLowEnd)
+    T(pf, "No3D", "Disable 3D", "Blank 3D world, lowest CPU use.", function(v)
+        pcall(function()
+            RunService:Set3dRenderingEnabled(not v)
+        end)
+    end)
+    breathe()
+    pf:Slider({
+        Title = "FPS Cap", Desc = "Highest FPS allowed.", Min = 15, Max = 360, Increment = 5, Default = 60, Flag = "FpsCap",
+        CallOnCreate = false,
+        Callback = function(v)
+            if Env.fps then
+                pcall(setfpscap, v)
+            else
+                note("FPS Cap", "Your executor doesn't support this.", "Warning")
+            end
+        end,
+    })
+
+    local su = Mi:Channel("executor")
+    local function supportText()
+        local function yes(v, off)
+            return v and "Found" or "Missing (" .. off .. ")"
+        end
+        return string.format("Game remotes: %d of %d found%s\nFurniture catalog: %s\nHook (Snowball Aim): %s\nHidden overlay: %s\nPrompts: %s\nKey presses: %s\nConfigs: %s\nFPS cap: %s",
+            Env.remotes or 0, Env.remoteTotal or 0, Env.live and "" or " (the features that use them are off)",
+            yes(Env.catalog, "Auto Needs, skills and chores can't find furniture"),
+            yes(typeof(hookmetamethod) == "function", "Snowball Aim is off, Auto Throw still works"),
+            Env.hui and "Hidden screen" or "Core screen",
+            yes(Env.prompt, "the ward bell uses the game's hold"),
+            yes(Env.keys, "Anti AFK uses the idle fallback only"),
+            yes(Env.files, "configs don't save"),
+            yes(Env.fps, "FPS cap off"))
+    end
+    local supBox = su:Paragraph({ Title = "Executor Support", Content = supportText() })
+    BT(su, "Rescan", "Checks your executor and the game's modules again.", function()
+        table.clear(Hung)
+        pcall(scanEnv)
+        restoreId()
+        table.clear(Staff.Told)
+        table.clear(told)
+        Furn.scan(true)
+        supBox:SetDesc(supportText())
+        pcall(function()
+            UI.TitleDD:Refresh(Style.titles(), true)
+        end)
+        note("Support", "Scan finished.", "Success")
+    end)
+
+    local ms = Mi:Channel("script")
+    SL(ms, "Speed", "Script Speed", "How fast the automatic actions run, 100 is instant.", 1, 100, 1)
+    T(ms, "AntiAFK", "Anti AFK", "Keeps you counted as active and stops Roblox from kicking you.")
+    ms:Divider()
+    T(ms, "Streamer", "Streamer Mode", "Hides names in the menu, ESP and pop-ups.", function(v)
+        pcall(function()
+            Window:SetProfile(v and { DisplayName = "Hidden", Username = "hidden" } or { DisplayName = LP.DisplayName, Username = LP.Name })
+        end)
+    end)
+    T(ms, "Notify", "Notifications", "Shows the script's pop-ups.")
+    ms:Divider()
+
+    -- panic turns off every feature and leaves the style options and the staff switches as you set them
+    local KEEP = {}
+    for _, k in ipairs({ "Notify", "Streamer", "LowEnd", "No3D", "AutoRejoin", "StaffWatch", "StaffLeave", "StaffPanic",
+        "Hunger", "Energy", "Hygiene", "Fun", "Comfort", "Bladder", "PerfectCatch", "PerfectTreat", "FishShift",
+        "FriendlyOnly", "StopAtMax" }) do
+        KEEP[k] = true
+    end
+    panic = function()
+        for k, el in pairs(toggles) do
+            if not KEEP[k] and el:Get() then
+                el:Set(false)
+            end
+        end
+        Move.stop()
+        cancelAction()
+        if Fish.State ~= "Off" then
+            fire("FishEvent", "Stop")
+        end
+        Body.Owner = nil
+        note("Panic", "Everything is off.", "Warning")
+    end
+    Staff.Panic = panic
+    BT(ms, "Panic", "Turns every feature off.", panic)
+    BT(ms, "Unload", "Removes the script completely.", function()
+        Window:Destroy()
+    end)
+
+    pcall(function()
+        Window:CreateSettingsTab()
+    end)
+    boot("menu tab: Misc")
+
+    for _, q in ipairs({ { "AutoFish", "Auto Fish" }, { "AutoHospital", "Auto Hospital Shift" }, { "AutoNeeds", "Auto Needs" },
+        { "SnowAim", "Snowball Aim" } }) do
+        breathe()
+        right[q[1]] = Window.Right:Toggle({
+            Title = q[2], CallOnCreate = false,
+            Callback = function(v)
+                UI[q[1]]:Set(v)
+            end,
+        })
+    end
+    Window.Right:Button({ Title = "Panic", Callback = panic })
+
+    ------------------------------------------------ live text
+    local lastTitles = nil
+    slowStep = function()
+        supBox:SetDesc(supportText())
+        local raw = LP:GetAttribute("TitlesOwned")
+        if raw ~= lastTitles then
+            lastTitles = raw
+            pcall(function()
+                UI.TitleDD:Refresh(Style.titles(), true)
+            end)
+        end
+        local c = coins()
+        Stat.StartCoins = Stat.StartCoins or c
+        local needLine = {}
+        for _, n in ipairs(NEEDS) do
+            needLine[#needLine + 1] = string.format("%s %d", n, math.floor(need(n)))
+        end
+        local skillLine = {}
+        for _, sk0 in ipairs({ "Cooking", "Charisma", "Fitness", "Logic", "Music", "Painting" }) do
+            skillLine[#skillLine + 1] = string.format("%s %d", sk0, skillLevel(sk0))
+        end
+        local shift = LP:GetAttribute("JobShift")
+        statBox:SetDesc(string.format(
+            "Coins %s  |  Made this session %s  |  Cash %s  |  Level %s\nNeeds: %s\nSkills: %s\nShift: %s  |  Earned %s\nFish %d (perfect %d)  |  Patients %d  |  Harvests %d  |  Paintings %d\nTalks %d  |  Chores %d  |  Throws %d  |  Claims %d\nRunning %d min  |  %s",
+            short(c), short(math.max(c - Stat.StartCoins, 0)), short(LP:GetAttribute("PremiumBalance")), tostring(LP:GetAttribute("Level") or "?"),
+            table.concat(needLine, ", "), table.concat(skillLine, ", "),
+            shift and tostring(LP:GetAttribute("JobShiftTitle") or shift) or "none", short(LP:GetAttribute("JobShiftEarnings")),
+            Stat.Fish, Stat.Perfect, Stat.Patients, Stat.Harvests, Stat.Paintings, Stat.Talks, Stat.Chores, Stat.Throws, Stat.Claims,
+            math.floor((os.clock() - Stat.Start) / 60), Stat.Status or "Idle"))
+    end
+end
+
+boot("part ready: ui")
+---------------------------------------------------------------- main loops
+
+local failed = {}
+local function guard(name, fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok and not failed[name] then
+        failed[name] = true
+        note("SARHUB", name .. " had a problem: " .. tostring(err):sub(1, 90), "Error", 6)
+        boot("error in " .. name .. ": " .. tostring(err))
+    end
+    return ok and err
+end
+
+local function snowWanted()
+    return (S.AutoThrow or S.AutoScoop) and Snow.inFight()
+end
+
+-- something more important than Life wants the body: Life lets go at once
+Body.higher = function()
+    return S.AutoFish or S.AutoHospital or snowWanted() or Body.Owner == "Travel"
+end
+
+-- one body thread: fishing or the hospital, then the snowball fight, then everything your Sim does at home and in town
+local Loop = { Body = false }
+local function bodyLoop()
+    while alive and Loop.Body do
+        local did = false
+        if Body.Owner == "Travel" or not alive0() or LP:GetAttribute("BuildModeEnabled") then
+            task.wait(0.5)
+        elseif S.AutoFish then
+            if Body.take("Fish") then
+                guard("Auto Fish", Fish.run)
+                Body.free("Fish")
+                did = true
+                task.wait(2)
+            end
+        elseif S.AutoHospital then
+            if Body.take("Hospital") then
+                guard("Auto Hospital Shift", Hosp.run)
+                Body.free("Hospital")
+                did = true
+                task.wait(1)
+            end
+        elseif snowWanted() then
+            if Body.take("Snow") then
+                guard("Snowball fight", Snow.run)
+                Body.free("Snow")
+                did = true
+            end
+        elseif Life.wanted() then
+            if Body.take("Life") then
+                did = guard("Life", Life.step) == true
+                Body.free("Life")
+            end
+        end
+        if not did then
+            Stat.Status = "Idle"
+            task.wait(gap(0.6))
+        else
+            task.wait(gap(blatant() and 0.05 or rand(0.3, 0.8)))
+        end
+    end
+    Loop.BodyThread = nil
+end
+
+-- the "hold" helper in Life checks this too, so a need top-up stops when Auto Fish or travel takes over
+do
+    local rawHold = hold
+    hold = function(n, watch, busy, m)
+        return rawHold(n, function()
+            return Body.higher() or (watch and watch() or false)
+        end, busy, m)
+    end
+end
+
+local Busy = {}
+local function once(name, fn)
+    if Busy[name] then
+        return
+    end
+    Busy[name] = true
+    task.spawn(function()
+        guard(name, fn)
+        Busy[name] = nil
+    end)
+end
+
+-- the features that only send messages and never need the body
+local function remoteStep()
+    guard("Small fixes", Fix.tick)
+    guard("Anti AFK", afkStep)
+    if S.AlwaysRun and due("run", 8) then
+        fire("Run", true)
+    end
+    if S.FullPetNeeds and due("petfill", blatant() and 3 or 6) then
+        guard("Full Pet Needs", Pet.fill)
+    end
+    if S.AutoPetCare and due("petcare", blatant() and 8 or 20) then
+        guard("Auto Pet Care", Pet.care)
+    end
+    if S.Horoscope and due("horo", 600) then
+        once("Daily Horoscope", Talk.horoscope)
+    end
+    if S.AutoDaily and due("daily", 60) then
+        once("Auto Daily Reward", Reward.daily)
+    end
+    if S.AutoBills and due("bills", 60) then
+        once("Auto Pay Bills", Reward.bills)
+    end
+    if (S.AutoTiers or S.AutoTasks or S.AutoBonus) and due("pass", 90) then
+        once("Pass", Reward.pass)
+    end
+    if S.SnowAim and not Snow.Hooked and due("snowhook", 10) then
+        guard("Snowball Aim", Snow.hook)
+    end
+end
+
+local function set(text)
+    local t = {}
+    for k in text:gmatch("%S+") do
+        t[#t + 1] = k
+    end
+    return t
+end
+
+local Systems = {
+    { Name = "Remote", Keys = set("AutoWake AutoWarm AutoUmbrella AntiAFK AlwaysRun FullPetNeeds AutoPetCare Horoscope AutoDaily AutoBills AutoTiers AutoTasks AutoBonus SnowAim"),
+        Run = remoteStep, Gap = 1 },
+    { Name = "Kitchen", Keys = set("PerfectCook"),
+        Run = function()
+            guard("Perfect Cooking", onKitchen)
+        end, Gap = 0.1 },
+    { Name = "ESP", Keys = set("PlayerESP ResidentESP"),
+        Run = function()
+            guard("ESP", Vis.step)
+        end, Gap = 0.5 },
+    { Name = "Light", Keys = set("Fullbright NoFog"),
+        Run = function()
+            guard("Lighting", Light.step)
+        end, Gap = 1 },
+}
+
+local BODY_KEYS = set("AutoFish AutoHospital AutoThrow AutoScoop AutoNeeds AutoCook AutoPaint AutoSellPaint AutoRead AutoWorkout AutoMusic AutoComputer AutoTrash AutoLaundry AutoIron AutoVacuum AutoMop AutoMess AutoDishes AutoRobot AutoTill AutoPlant AutoWater AutoHarvest AutoSellHarvest AutoBaby AutoBabyPlay AutoTeach AutoStory AutoPotty AutoTalk AutoMissions")
+
+local function anyKey(keys)
+    for _, k in ipairs(keys) do
+        if S[k] then
+            return true
+        end
+    end
+    return false
+end
+
+-- a system that was just switched off lets go of what it shows or holds
+local function settle(name)
+    if name == "ESP" then
+        pcall(Vis.clear)
+    end
+end
+
+-- every loop only exists while a feature that needs it is on. with everything off the script only keeps its stats.
+wake = function()
+    if not alive then
+        return
+    end
+    for _, sys in ipairs(Systems) do
+        local on = anyKey(sys.Keys)
+        if on and not sys.Live then
+            sys.Live = true
+            sys.Conn = RunService.Heartbeat:Connect(function()
+                if alive and (not sys.Gap or due(sys.Name, sys.Gap)) then
+                    sys.Run()
+                end
+            end)
+            boot("running: " .. sys.Name)
+        elseif sys.Live and not on then
+            sys.Live = false
+            if sys.Conn then
+                sys.Conn:Disconnect()
+                sys.Conn = nil
+            end
+            timers[sys.Name] = nil
+            settle(sys.Name)
+        end
+    end
+    local bodyOn = anyKey(BODY_KEYS)
+    if bodyOn and not Loop.Body then
+        Loop.Body = true
+        if not Loop.BodyThread then
+            Loop.BodyThread = task.spawn(bodyLoop)
+            boot("running: Body")
+        end
+    elseif not bodyOn and Loop.Body then
+        Loop.Body = false
+        Move.stop()
+        if Fish.State ~= "Off" then
+            fire("FishEvent", "Stop")
+            Fish.State = "Off"
+        end
+    end
+end
+
+restoreId()
+buildUI()
+if not alive then
+    return
+end
+boot("menu finished")
+wake()
+Staff.all()
+
+track(Players.PlayerAdded:Connect(function(p)
+    task.delay(1, function()
+        if alive then
+            Staff.check(p)
+        end
+    end)
+end))
+track(Players.PlayerRemoving:Connect(function(p)
+    Staff.left(p)
+end))
+-- a new character: the old moves are dead
+track(LP.CharacterAdded:Connect(function()
+    Move.stop()
+    Chop.Epoch = nil
+end))
+
+task.spawn(function()
+    while alive do
+        guard("Stats", slowStep)
+        task.wait(1)
+    end
+end)
+
+---------------------------------------------------------------- unload (shared by the menu, the close button and a re-run)
+cleanup = function()
+    if not alive then
+        return
+    end
+    Move.stop()
+    if Fish.State ~= "Off" then
+        fire("FishEvent", "Stop")
+    end
+    alive = false
+    Loop.Body = false
+    for _, sys in ipairs(Systems) do
+        if sys.Conn then
+            sys.Conn:Disconnect()
+        end
+    end
+    for _, c in ipairs(Conns) do
+        pcall(function()
+            c:Disconnect()
+        end)
+    end
+    Wrap.back()
+    pcall(function()
+        if S.LowEnd then
+            applyLowEnd(false)
+        end
+        if S.No3D then
+            RunService:Set3dRenderingEnabled(true)
+        end
+    end)
+    pcall(Vis.clear)
+    pcall(function()
+        if Vis.Root then
+            Vis.Root:Destroy()
+        end
+    end)
+    Light.restore()
+    genv.SARHUB_RB_Unload = nil
+end
+
+genv.SARHUB_RB_Unload = function()
+    Window:Destroy()
+end
+
+note("SARHUB", "Loaded in Legit mode.", "Success", 5)
+boot("loaded, waiting for a feature")
